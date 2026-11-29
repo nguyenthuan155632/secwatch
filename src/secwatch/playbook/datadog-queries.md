@@ -1,0 +1,25 @@
+# Datadog Query Notes
+
+Field semantics and query patterns observed in this deployment's production telemetry. Keep this file specific to your environment and update it as you learn. Entries are leads, not facts. Revalidate each one against current data with a bounded query before relying on it. Use the connector's DDSQL guidance (`list_datadog_skills`, `load_datadog_skill`) for syntax.
+
+## Connector
+
+- Server `datadog` (`https://mcp.datadoghq.com/v1/mcp`). Main log tools are `analyze_datadog_logs` (DDSQL) and `search_datadog_logs`. Only read tools are permitted. The runner lists them in `READ_TOOLS` in `gate.py`.
+- No dedicated Security Signals reader is currently exposed, so Signals stays out of the assigned checks. See playbook section 4.
+
+## Sources
+
+- Record your usual sources here (for example `nginx`, `ruby`, `nodejs`). Discover the current inventory each run anyway, including audit feeds.
+
+## Nginx
+
+- Access events carry `uri:` in the message, `@status` and `@forwardedfor`. They lack `@http.url_details.path` and `@http.useragent`.
+- Quote path phrases. A quoted `"uri:/path"` phrase can match events that the unquoted form misses entirely.
+- Path-probe set, as quoted `uri:` phrases on `source:nginx`: `/.env`, `/.git`, `/wp-login`, `/wp-admin`, `/phpmyadmin`, `/xmlrpc.php`, `/cgi-bin`, `/actuator`, `/etc/passwd`, `/adminer`, `/vendor/phpunit`, `/.aws`, `/server-status`, `/boaform`, `/HNAP1`, `/.svn`, `/id_rsa`.
+- Also check encoded traversal and SQL probes (`%2e%2e`, `union select`) in edge logs. Check `shell.php` in both access and error messages. Error logs may carry an `open()` path with no `uri:` field. Some failed probes are visible only this way.
+- Avoid bare `.env` and `.aws` across all sources, and avoid `..%2f` and `uri:/owa/`. Tokenization matched unrelated traffic, including normal login and OAuth URLs. Login, logout, registration and authorization routes are ordinary surfaces, so judge behavior on them by context.
+
+## Enumeration and brute force
+
+- Group short-bucket 404s by verified client and distinct paths even when fixed probes return zero. One observed enumeration burst produced hundreds of 404s across hundreds of unrelated paths in a few seconds. Verify path mix, cadence and outcomes before classifying enumeration.
+- A per-client denied-login threshold (for example 90 in 30 minutes) is triage only. Investigate credible sequences below it too.

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secwatch"
+dynamic = ["version"]
+description = "Scheduled production security scan through a single Datadog MCP read gate"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Topic :: Security",
+]
+
+[project.scripts]
+secwatch = "secwatch.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "secwatch.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+secwatch = ["playbook/*.md"]

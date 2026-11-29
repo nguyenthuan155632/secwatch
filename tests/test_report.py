@@ -1,0 +1,114 @@
+"""Report contract: header, required sections, privacy gate and Slack preview format."""
+
+import unittest
+
+from secwatch.report import parse_utc, privacy_issue, read_header, slack_summary, thread_summary, validate
+
+HEADER = ("---\nwindow_start_utc: 2026-11-28T05:41:44Z\nwindow_end_utc: 2026-11-28T06:15:47Z\n"
+          "reviewed_through_utc: {through}\nscan_status: {status}\n---\n\n")
+SECTIONS = "## Summary\n\nQuiet.\n\n## Coverage\n\nAll areas.\n\n## Findings\n\nNone.\n"
+START, END = parse_utc("2026-11-28T05:41:44Z"), parse_utc("2026-11-28T06:15:47Z")
+REPORT = "tmp/security-investigation/reports/test.md"
+
+
+class HeaderTest(unittest.TestCase):
+    def test_unavailable_status_cannot_advance_the_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "Scan status conflicts"):
+            read_header(HEADER.format(through="2026-11-28T06:15:47Z", status="unavailable"))
+
+    def test_window_must_match_the_assignment(self):
+        report = HEADER.format(through="2026-11-28T06:15:47Z", status="complete") + SECTIONS
+        with self.assertRaisesRegex(ValueError, "differs from the assigned window"):
+            validate(report, START, parse_utc("2026-11-28T06:20:00Z"))
+
+    def test_required_sections(self):
+        complete = HEADER.format(through="2026-11-28T06:15:47Z", status="complete")
+        with self.assertRaisesRegex(ValueError, "missing required sections: Coverage, Findings"):
+            validate(complete + "## Summary\n\nQuiet.\n", START, END)
+        partial = HEADER.format(through="2026-11-28T06:00:00Z", status="partial") + SECTIONS
+        with self.assertRaisesRegex(ValueError, "missing required sections: Coverage issue"):
+            validate(partial, START, END)
+        body, through, status = validate(complete + SECTIONS, START, END)
+        self.assertEqual((through, status), (END, "complete"))
+
+
+class PrivacyTest(unittest.TestCase):
+    def test_rejects_credentials_and_identifiers(self):
+        for text, issue in (
+            ("contact ops@example.com", "an email address"),
+            ("token ghp_abcdefghijklmnop1234", "a credential token"),
+            ("Authorization: Bearer abcdefghijklmnopqrstuvwx", "a bearer credential"),
+            ("password=Sup3rSecretValue!", "a credential value"),
+            ("user_id: 482913", "a raw user or account ID"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(privacy_issue(text), issue)
+
+    def test_allows_security_prose(self):
+        for text in ("password reset events rose", "token: unavailable", "session_id field missing",
+                     "user ID values were withheld", "1,579,457 events at 2026-11-28 14:41:44 JST"):
+            with self.subTest(text=text):
+                self.assertIsNone(privacy_issue(text))
+
+
+class SlackPreviewTest(unittest.TestCase):
+    def test_slack_groups_related_summary_sentences_in_one_section(self):
+        end = parse_utc("2026-11-28T06:35:18Z")
+        body = ("## Summary\n\nNo new findings. Security signals were 0. "
+                "The scan covered 1,579,457 events.\n")
+        self.assertEqual(slack_summary(body, START, end, end, "complete", REPORT).split("\n\n"), [
+            "*Production security scan complete*\n_2026-11-28 14:41:44 - 15:35:18 JST_",
+            "*Findings*\nNo new findings. Security signals were 0. The scan covered 1,579,457 events.",
+            f"*Report*\n`{REPORT}`",
+        ])
+
+    def test_slack_puts_highlighted_finding_bullets_before_coverage(self):
+        end = parse_utc("2026-11-28T06:35:18Z")
+        body = ("## Summary\n\n- **Checkout API** recorded authorization codes. Code usability is unknown.\n"
+                "- **Identity** had a new verified access anomaly.\n\n"
+                "Further investigation details.\n\n## Coverage issue\n\nThe identity audit query timed out.")
+        message = slack_summary(body, START, end, end, "partial", REPORT)
+        self.assertEqual(message.split("\n\n")[1:3], [
+            "*Findings*\n• *Checkout API* recorded authorization codes. Code usability is unknown.\n"
+            "• *Identity* had a new verified access anomaly.",
+            "*Coverage*\nThe identity audit query timed out.",
+        ])
+        self.assertNotIn("Further investigation details", message)
+
+    def test_unavailable_scan_reports_the_reason_and_suppresses_a_false_all_clear(self):
+        body = "## Summary\n\nNo new or escalating findings.\n\n## Coverage issue\n\nDatadog log reads timed out."
+        self.assertEqual(slack_summary(body, START, END, START, "unavailable", REPORT).split("\n\n"), [
+            "*Production security scan unavailable*\n_2026-11-28 14:41:44 - 15:15:47 JST_",
+            "*Coverage*\nDatadog log reads timed out.",
+            "*Next scan*\nRetries this entire window.",
+            f"*Report*\n`{REPORT}`",
+        ])
+
+    def test_partial_scan_keeps_verified_findings_and_distinguishes_the_retry_boundary(self):
+        start, end = parse_utc("2026-11-28T14:30:00Z"), parse_utc("2026-11-28T15:04:00Z")
+        through = parse_utc("2026-11-28T15:00:00Z")
+        body = "## Summary\n\nOne verified access anomaly.\n\n## Coverage issue\n\nThe final log query timed out."
+        message = slack_summary(body, start, end, through, "partial", REPORT)
+        self.assertIn("2026-11-28 23:30:00 - 2026-11-29 00:04:00 JST", message)
+        self.assertIn("One verified access anomaly.", message)
+        self.assertIn("*Next scan*\nResumes at 2026-11-29 00:00:00 JST.", message)
+
+
+class ThreadSummaryTest(unittest.TestCase):
+    def test_missing_or_empty_section_gives_no_reply(self):
+        self.assertEqual(thread_summary("## Summary\n\nQuiet.\n"), "")
+        self.assertEqual(thread_summary("## Plain summary\n\n## Coverage\n\nx"), "")
+
+    def test_only_the_plain_summary_section_is_used(self):
+        body = "## Summary\n\nTechnical.\n\n## Plain summary\n\nAll quiet this hour.\n\n## Coverage\n\nDetails."
+        self.assertEqual(thread_summary(body), "_Plain-English summary_\n\nAll quiet this hour.")
+
+    def test_long_summary_is_cut_at_a_line_boundary(self):
+        body = "## Plain summary\n\n" + "\n".join(f"- point {i} " + "x" * 80 for i in range(80))
+        reply = thread_summary(body)
+        self.assertLessEqual(len(reply), 4000)
+        self.assertTrue(reply.endswith("…(see the report for the rest)"))
+
+
+if __name__ == "__main__":
+    unittest.main()

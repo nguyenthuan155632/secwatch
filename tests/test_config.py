@@ -1,0 +1,82 @@
+"""Operator configuration, secret handling and Slack retry."""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from secwatch import config, notify
+
+
+class ConfigTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def write(self, **data):
+        (self.root / "config.json").write_text(json.dumps(data))
+
+    def test_defaults_and_workspace_outside_home(self):
+        self.write(slack_channel="#security", workspace=str(self.root / "ws"))
+        loaded = config.load(self.root, home=self.home)
+        self.assertEqual(loaded.agent_timeout, 40 * 60)
+        self.assertEqual(loaded.reports, config.DEFAULT_STATE_DIR / "reports")
+        self.assertEqual(loaded.playbook_overrides, self.root / "playbook")
+
+    def test_state_dir_is_configurable_but_never_inside_the_workspace(self):
+        self.write(slack_channel="#security", workspace=str(self.root / "ws"), state_dir=str(self.root / "state"))
+        self.assertEqual(config.load(self.root, home=self.home).reports, self.root / "state" / "reports")
+        self.write(slack_channel="#security", workspace=str(self.root / "ws"), state_dir=str(self.root / "ws" / "s"))
+        with self.assertRaisesRegex(ValueError, "outside the agent workspace"):
+            config.load(self.root, home=self.home)
+
+    def test_workspace_inside_home_is_rejected(self):
+        self.write(slack_channel="#security", workspace=str(self.home / "ws"))
+        with self.assertRaisesRegex(ValueError, "outside the home directory"):
+            config.load(self.root, home=self.home)
+
+    def test_unknown_keys_missing_channel_and_long_timeout_are_rejected(self):
+        for data, message in (({"slack_channel": "#s", "gateway": "x"}, "accepts only"),
+                              ({}, "Set slack_channel"),
+                              ({"slack_channel": "#s", "agent_timeout_minutes": 75}, "between 5 and 59")):
+            with self.subTest(data=data):
+                (self.root / "config.json").write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, message):
+                    config.load(self.root, home=self.home)
+
+    def test_secret_must_be_private_regular_file(self):
+        secret = self.root / "slack.token"
+        secret.write_text("xoxb-1\n")
+        os.chmod(secret, 0o644)
+        with self.assertRaisesRegex(PermissionError, "mode 0600"):
+            config.read_secret(secret)
+        os.chmod(secret, 0o600)
+        self.assertEqual(config.read_secret(secret), "xoxb-1")
+        link = self.root / "link.token"
+        link.symlink_to(secret)
+        with self.assertRaises(OSError):
+            config.read_secret(link)
+
+
+class NotifyTest(unittest.TestCase):
+    def test_transient_failure_is_retried_once(self):
+        responses = [OSError("reset"), io.BytesIO(b'{"ok":true}')]
+        with patch("secwatch.notify.urlopen", side_effect=responses) as slack, patch("secwatch.notify.time.sleep"):
+            notify.post("token", "#c", "hello")
+        self.assertEqual(slack.call_count, 2)
+
+    def test_permanent_failure_is_not_retried(self):
+        with patch("secwatch.notify.urlopen", return_value=io.BytesIO(b'{"ok":false,"error":"invalid_auth"}')) as slack:
+            with self.assertRaisesRegex(RuntimeError, "invalid_auth"):
+                notify.post("token", "#c", "hello")
+        self.assertEqual(slack.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

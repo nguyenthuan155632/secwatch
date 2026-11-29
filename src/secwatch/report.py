@@ -1,0 +1,134 @@
+"""Report contract: coverage header, required sections, privacy gate and Slack preview.
+
+The YAML header of the latest published report is the only coverage checkpoint.
+"""
+
+import re
+from datetime import datetime, timedelta, timezone
+
+UTC = timezone.utc
+JST = timezone(timedelta(hours=9))
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+REPORT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{4}(?:\d{2})?\+0900\.md")
+HEADER = re.compile(
+    r"\A---\nwindow_start_utc: (\S+)\nwindow_end_utc: (\S+)\nreviewed_through_utc: (\S+)\n"
+    r"(?:scan_status: (complete|partial|unavailable)\n)?---\n"
+)
+REQUIRED_SECTIONS = ("Summary", "Coverage", "Findings")
+# Values the playbook forbids in any persisted artifact. Matching is deliberately specific so that
+# prose such as "password reset events" or "token: unavailable" is not rejected.
+PRIVATE_DATA = (
+    ("an email address", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", re.I)),
+    ("a credential token", re.compile(r"\b(?:xox[abposr]-|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}")),
+    ("a bearer credential", re.compile(r"\bbearer\s+[A-Za-z0-9._~+/-]{16,}", re.I)),
+    ("a credential value", re.compile(
+        r"\b(?:password|passwd|secret|api[_ -]?key|access[_ -]?token|token|cookie|session[_ -]?id)"
+        r"\s*[:=]\s*[\"']?(?=[^\s\"']*\d)[^\s\"']{12,}", re.I)),
+    ("a raw user or account ID", re.compile(r"\b(?:user|account|customer)[_ -]?id\s*[:=]\s*[\"']?\d{3,}", re.I)),
+)
+IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+THREAD_LIMIT = 3900  # Slack's recommended maximum for message text is 4,000 characters.
+
+
+def parse_utc(value):
+    return datetime.strptime(value, UTC_FORMAT).replace(tzinfo=UTC)
+
+
+def read_header(report):
+    match = HEADER.match(report)
+    if not match:
+        raise ValueError("Missing UTC coverage fields at the start of the report")
+    start, end, through = map(parse_utc, match.groups()[:3])
+    if not start <= through <= end or start >= end:
+        raise ValueError("Invalid report coverage interval")
+    status = match[4]
+    if (status == "unavailable" and through != start) or (status == "complete" and through != end):
+        raise ValueError("Scan status conflicts with the reviewed interval")
+    return start, end, through, status
+
+
+def privacy_issue(text, secrets=()):
+    """Return a description of the first forbidden value in text, or None. Never echoes the value."""
+    if any(secret and secret in text for secret in secrets):
+        return "a runner secret"
+    for description, pattern in PRIVATE_DATA:
+        if pattern.search(text):
+            return description
+    return None
+
+
+def validate(report, start, end, secrets=()):
+    """Validate a draft for the assigned window. Return (body, reviewed_through, status)."""
+    reported_start, reported_end, through, status = read_header(report)
+    if (reported_start, reported_end) != (start, end):
+        raise ValueError("The report window differs from the assigned window")
+    body = report.split("\n---\n", 1)[1].strip()
+    if not body:
+        raise ValueError("The report has no investigation results")
+    required = REQUIRED_SECTIONS if status == "complete" else (*REQUIRED_SECTIONS, "Coverage issue")
+    missing = [name for name in required if not re.search(rf"^## {re.escape(name)}[ \t]*$", body, re.M)]
+    if missing:
+        raise ValueError(f"The report is missing required sections: {', '.join(missing)}")
+    issue = privacy_issue(report, secrets)
+    if issue:
+        raise ValueError(f"The report contains {issue} and was not published")
+    return body, through, status
+
+
+def jst_range(start, end):
+    start, end = start.astimezone(JST), end.astimezone(JST)
+    end_format = "%H:%M:%S" if start.date() == end.date() else "%Y-%m-%d %H:%M:%S"
+    return f"{start:%Y-%m-%d %H:%M:%S} - {end.strftime(end_format)} JST"
+
+
+def section_preview(body, heading):
+    """First paragraph, or first contiguous bullet list, of a section in Slack mrkdwn."""
+    section = re.search(rf"^## {heading}[ \t]*\n(.*?)(?=^#|\Z)", body, re.M | re.S)
+    if not section:
+        return ""
+    paragraph = section[1].strip().split("\n\n", 1)[0]
+    paragraph = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", paragraph)
+    lines = paragraph.splitlines()
+    if lines and all(line.startswith("- ") for line in lines):
+        return "\n".join(f"• {line[2:]}" for line in lines)
+    return " ".join(lines)
+
+
+def slack_summary(body, start, end, through, status, path):
+    """Slack preview. Attack-source IPs stay in the detailed report only."""
+    summary = section_preview(body, "Summary")
+    limitation = section_preview(body, "Coverage issue")
+    sections = []
+    if status == "unavailable" or (status is None and through == start):
+        title = "Production security scan unavailable"
+        coverage = limitation or "Security findings could not be assessed for this window."
+        sections.append(f"*Coverage*\n{coverage}")
+    elif through < end or status == "partial":
+        title = "Production security scan partially reviewed"
+        if summary:
+            sections.append(f"*Findings*\n{summary}")
+        if limitation:
+            sections.append(f"*Coverage*\n{limitation}")
+    else:
+        title = "Production security scan complete"
+        sections.append(f"*Findings*\n{summary or 'See the report for findings.'}")
+    if through == start:
+        sections.append("*Next scan*\nRetries this entire window.")
+    elif through < end:
+        sections.append(f"*Next scan*\nResumes at {through.astimezone(JST):%Y-%m-%d %H:%M:%S} JST.")
+    sections.append(f"*Report*\n`{path}`")
+    header = f"*{title}*\n_{jst_range(start, end)}_"
+    return IPV4.sub("[IP in report]", "\n\n".join([header, *sections]))
+
+
+def thread_summary(body):
+    """The `## Plain summary` section as a Slack thread reply, or "" when the report has none."""
+    section = re.search(r"^## Plain summary[ \t]*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+    text = section[1].strip() if section else ""
+    if not text:
+        return ""
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", text)
+    text = re.sub(r"^- ", "• ", text, flags=re.M)
+    if len(text) > THREAD_LIMIT:
+        text = text[:THREAD_LIMIT].rsplit("\n", 1)[0] + "\n…(see the report for the rest)"
+    return IPV4.sub("[IP in report]", f"_Plain-English summary_\n\n{text}")

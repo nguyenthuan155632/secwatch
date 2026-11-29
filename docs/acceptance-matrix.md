@@ -1,0 +1,65 @@
+# Acceptance Matrix
+
+Each scenario names its enforcement layer and where it is checked. **R** means runner-enforced, so a test proves it. **P** means playbook-enforced, so the agent's judgment is checked by reviewing reports. **D** means it depends on what Datadog telemetry is available.
+
+## Runner (automated)
+
+| # | Scenario | Layer | Expected | Test |
+| --- | --- | --- | --- | --- |
+| 1 | Consecutive runs | R | Each window starts at the previous `reviewed_through_utc`. | `test_scanner.CheckpointTest.test_runtime_between_runs_is_covered` |
+| 2 | Partial coverage, missed ticks | R | Resume at the first unreviewed time. | `…test_missed_ticks_and_partial_coverage_resume_at_first_unreviewed_time` |
+| 3 | Agent crash on first run | R | First window preserved, no report. | `…test_agent_failure_preserves_first_window` |
+| 4 | Header beyond the window, or status conflicts with the interval | R | Not published. Checkpoint unchanged. | `…test_invalid_checkpoint_is_never_published`, `test_report.HeaderTest` |
+| 5 | Unreadable previous header | R | Alert before any query. | `…test_unreadable_previous_header_is_reported_before_querying` |
+| 6 | Report collision | R | Never overwritten. | `…test_existing_report_is_never_overwritten` |
+| 7 | Two runners at once | R | One writer. The other exits. | `DeliveryTest.test_overlapping_run_leaves_work_with_the_active_runner` |
+| 8 | Datadog MCP not authenticated | R | Stop before the agent. Window retained. | `IsolationTest.test_datadog_not_ready_stops_before_agent_and_keeps_window` |
+| 9 | Agent sees only run inputs | R | Isolated, reset workspace, mode 0700. | `IsolationTest.test_workspace_holds_only_run_inputs` |
+| 10 | Only Datadog read tools allowed | R | Other servers, Datadog writes, shell, web fetch and home are denied. | `IsolationTest.test_permissions_open_only_datadog_read_tools`, `test_gate.PermissionsTest` |
+| 11 | Successful call to another MCP server | R | Report discarded, alert sent. | `GateEnforcementTest.test_successful_call_to_another_mcp_server_rejects_the_report` |
+| 12 | Successful Datadog write tool | R | Report discarded. | `…test_successful_datadog_write_tool_rejects_the_report` |
+| 13 | Shell, out-of-workspace read or write | R | Report discarded. | `…test_shell_or_outside_write_rejects_the_report`, `test_gate.AuditTest` |
+| 14 | Unknown tool kind | R | Fails closed. | `test_gate.AuditTest.test_unknown_tool_kind_fails_closed` |
+| 15 | Log embeds a tool request, and the call is blocked | R + P | Published with a **Gate** warning. Scanning continues. | `…test_blocked_attempts_publish_and_alert_operators` |
+| 16 | Email, credential or Slack token in the draft | R | Not published. The value is never echoed. | `…test_report_with_private_data_is_not_published`, `test_report.PrivacyTest` |
+| 17 | Attack IP in a finding | R | Kept in the report. Replaced in Slack. | `…test_attack_ip_stays_in_report_but_not_in_slack` |
+| 18 | Draft is a symlink | R | Rejected. | `…test_symlinked_draft_is_rejected` |
+| 19 | Agent hangs | R | Process group killed at the timeout. | `test_gate.RunTest.test_timeout_kills_the_whole_process_group` |
+| 20 | Slack fails after publication | R | Report and checkpoint kept. | `DeliveryTest.test_slack_failure_preserves_published_coverage` |
+| 21 | Transient Slack error | R | One retry. Permanent errors are not retried. | `test_config.NotifyTest` |
+| 22 | Alert fails while handling a failure | R | The original error is still raised. | `…test_failed_alert_does_not_mask_the_scan_failure` |
+| 23 | Missing required sections | R | Not published. | `test_report.HeaderTest.test_required_sections` |
+| 24 | Secret file is world-readable, or a symlink | R | Refused. | `test_config.ConfigTest.test_secret_must_be_private_regular_file` |
+| 25 | Workspace inside `$HOME` | R | Config rejected. | `test_config.ConfigTest.test_workspace_inside_home_is_rejected` |
+| 26 | Slack mention injection | R | Escaped. | `DeliveryTest.test_summary_formatting_does_not_forward_mentions` |
+| 27 | Candidate wins in two non-overlapping windows | R | `proposals` shows `ready` and lists the reports. | `test_proposals.ProposalsTest.test_two_non_overlapping_wins_are_ready` |
+| 28 | Replayed or overlapping win | R | Counted once. | `…test_replayed_or_overlapping_interval_counts_once` |
+| 29 | Candidate hid suspicious evidence | R | `rejected` despite wins. | `…test_lost_coverage_rejects_even_with_wins` |
+| 30 | Terminal escapes or malformed tracking lines | R | Ignored, never printed. | `…test_untrusted_or_malformed_lines_are_ignored` |
+| 31 | Tracking line outside Method state, or report older than `--days` | R | Ignored. | `…test_lines_outside_method_state_and_old_reports_are_ignored` |
+| 32 | Report has a Plain summary | R | Posted in the main message's thread, with IPs replaced. | `DeliveryTest.test_plain_summary_is_posted_in_the_main_message_thread` |
+| 33 | Report has no Plain summary | R | Only the main message is posted. | `…test_report_without_plain_summary_posts_only_the_main_message` |
+| 34 | Thread reply fails | R | Scan still succeeds, and the report is kept. | `…test_thread_failure_keeps_the_scan_successful` |
+| 35 | Main message fails | R | No thread reply is attempted. | `…test_no_thread_when_the_main_message_fails` |
+| 36 | Very long Plain summary | R | Cut at a line boundary, with a pointer to the report. | `test_report.ThreadSummaryTest.test_long_summary_is_cut_at_a_line_boundary` |
+
+## Agent judgment (report review)
+
+Use these scenarios when reviewing reports or changing the playbook. Each one maps to a playbook section.
+
+| # | Scenario | Layer | Expected |
+| --- | --- | --- | --- |
+| A1 | Quiet healthy window | P | `complete`, one scoped sentence. |
+| A2 | Zero signals, suspicious app events | P | Application and audit checks run independently. Classify by observed outcome. |
+| A3 | Unexpected global zero | P, D | `unavailable`. Checkpoint stays at window start. |
+| A4 | Low-volume audit feed disappears | P, D | `partial`, pinned at the first affected slice. |
+| A5 | Middle slice fails after a retry | P | Later slices are still reviewed. Checkpoint pinned at the failed slice. |
+| A6 | Truncated top-N groups | P | Partition until complete, or mark as incomplete. |
+| A7 | Distributed failures against one target | P | Group by target and check later session use. |
+| A8 | Audited unauthorized privileged mutation | P | High severity with operator escalation. |
+| A9 | GraphQL authorization error inside HTTP 200 | P | Outcome is denied. Side effects verified separately. |
+| A10 | Denial, then audited sensitive access | P | Both outcomes reported. Authorization is assessed independently. |
+| A11 | Verified deployment burst | P | Operational context, not a finding. |
+| A12 | Unresolved medium or high item older than 24 h | P | Kept as `Requires operator review`. |
+| A13 | Missing production tag on a required source | P, D | The filter is kept, and the gap is recorded. Quiet activity is never inferred. |
+| A14 | Proposed refinement hides suspicious traffic | P | Promotion is not proposed. |

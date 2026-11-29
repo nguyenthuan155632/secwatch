@@ -1,0 +1,6 @@
+#!/bin/zsh
+# Run secwatch from a source checkout without installing it.
+# Usage: secwatch [scan | doctor | login | proposals [--days N]]
+set -euo pipefail
+export PYTHONPATH="${0:A:h:h}/src"
+exec /usr/bin/python3 -B -m secwatch "$@"

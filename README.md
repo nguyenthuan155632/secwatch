@@ -1,0 +1,208 @@
+# secwatch
+
+Scheduled production security scan for any service observed in Datadog. Every hour a Cursor Agent reviews one event-time window of production telemetry through **a single gate, the Datadog MCP read tools**. It writes a Markdown report and the runner posts a short Slack summary.
+
+- Reports go to `~/.local/state/secwatch/reports/`. The header of the latest report is the coverage checkpoint.
+- Checks cover edge and application traffic, identity and sessions, authorization and privilege, sensitive data and business actions, and cloud and workload activity.
+- The runner uses only the Python standard library. It has no dependencies, no database, no services to deploy, and no other telemetry path.
+- How the gate works and what it trusts: [architecture](docs/architecture.md).
+
+## Layout
+
+```
+secwatch/
+├── pyproject.toml             Package metadata; installs the `secwatch` command
+├── bin/secwatch               Run from a source checkout without installing
+├── src/secwatch/
+│   ├── cli.py                 Command dispatch: scan (default) | doctor | login | proposals
+│   ├── config.py              Operator config and secret loading (~/.config/secwatch)
+│   ├── gate.py                The Datadog MCP gate: preflight, permissions, isolated workspace, audit
+│   ├── scanner.py             One scan: checkpoint -> gate -> validate -> publish -> Slack
+│   ├── report.py              Report contract, privacy gate, Slack preview
+│   ├── notify.py              Slack delivery
+│   ├── proposals.py           Read-only summary of adaptive experiments across reports
+│   └── playbook/              Packaged defaults
+│       ├── playbook.md        What the agent investigates and how it reports
+│       ├── datadog-queries.md Field semantics and query notes (site file, overridable)
+│       ├── adaptive-rules.md  Operator-approved query refinements (site file, overridable)
+│       └── run-instructions.md Per-run message sent to the agent
+├── docs/
+│   ├── architecture.md        Trust boundaries and the three gate layers
+│   ├── operations.md          Files, schedule and failure runbook
+│   └── acceptance-matrix.md   Scenarios and the tests that cover them
+└── tests/
+```
+
+On the machine, secwatch keeps everything outside the package:
+
+| Path | Contents |
+| --- | --- |
+| `~/.config/secwatch/` | `config.json`, `slack.token`, and optional site playbook files in `playbook/` |
+| `~/.local/state/secwatch/` | `reports/`, `run.lock`, first-run marker |
+| `/Users/Shared/secwatch/workspace/` | Isolated agent workspace, reset every run |
+
+## Requirements
+
+- macOS (launchd), `/usr/bin/python3` 3.9 or later, and zsh.
+- Cursor Agent CLI at `~/.local/bin/agent`, with a `datadog` MCP server configured in `~/.cursor/mcp.json`.
+- A Slack bot token that can post to the target channel.
+
+## Install
+
+```sh
+pipx install git+https://github.com/<you>/secwatch        # or: pipx install /path/to/secwatch
+# Without pipx: /usr/bin/python3 -m pip install --user /path/to/secwatch
+secwatch --help
+```
+
+To run from a source checkout without installing, use `bin/secwatch` in place of `secwatch` in every command below.
+
+## Setup
+
+1. Write the operator config. Make the directory `0700` and both files `0600`.
+
+   ```sh
+   install -d -m 700 ~/.config/secwatch
+   printf '{\n  "slack_channel": "#security-alerts"\n}\n' > ~/.config/secwatch/config.json
+   chmod 600 ~/.config/secwatch/config.json
+   # One line: the approved Slack bot token.
+   (umask 077; pbpaste > ~/.config/secwatch/slack.token)
+   ```
+
+2. Authenticate Datadog MCP for the isolated agent workspace. This is a one-time browser login. Cursor stores MCP auth per workspace path, so this login is separate from your normal Cursor login.
+
+   ```sh
+   secwatch login
+   ```
+
+3. Verify the gate:
+
+   ```sh
+   secwatch doctor
+   ```
+
+4. Run a first scan by hand, then install the schedule ([operations](docs/operations.md#schedule)).
+
+   ```sh
+   secwatch
+   ```
+
+## Commands
+
+Commands work from any directory.
+
+| Command | What it does | When to use it |
+| --- | --- | --- |
+| `secwatch` or `secwatch scan` | Runs one scan: reviews the window since the last checkpoint, publishes a report and posts to Slack. Exits quietly if another scan holds the lock. | Scheduled by launchd, or run by hand to scan now. |
+| `secwatch doctor` | Checks that Datadog MCP is `ready`, counts the allowed and denied tools and the denied MCP servers, checks that the Slack token is readable, and shows the state directory and any playbook overrides. Changes nothing. | After setup, after a `requires_authentication` failure, after changing Cursor MCP servers. |
+| `secwatch login` | Opens the Datadog MCP browser login for the isolated workspace. | First setup, or when `doctor` reports `requires_authentication`. |
+| `secwatch proposals [--days N]` | Lists adaptive query experiments from the last N days of reports (default 14) and which ones are ready to promote. Read-only. | Weekly, or when a report mentions a promising experiment. |
+| `secwatch --help` | Shows usage. | — |
+
+Exit status is `0` on success. On failure the command prints one line to stderr and exits `1`; a failed scan also posts the reason to Slack.
+
+## Reading results
+
+- **Slack** gets one message per scan: the title (`complete`, `partially reviewed`, `unavailable` or `failed`), the Summary findings, any Coverage issue, where the next scan resumes, and the report path. A **Gate** section appears when the agent tried a blocked tool. Treat that as a possible prompt-injection signal. Attack-source IPs never appear in Slack; open the report for them.
+- **Slack thread**: right after the main message is delivered, the runner replies in its thread with the report's `## Plain summary`. It is a short, readable note for non-specialists: a bold one-line verdict, numbered security issues with next steps, other (non-security) problems by service, one paragraph covering the areas that looked normal, blind spots, and what is still being watched. Playbook section 9 sets the style. If a report has no such section, or the reply fails, the scan still counts as successful and the log says why.
+- **Reports** in `~/.local/state/secwatch/reports/` are named by scan end time in JST, for example `2026-11-28T220609+0900.md`. Each contains Summary, Coverage, Findings, Watchlist, Outstanding coverage and Method state.
+- **Log** of runner output, one `Published …` line per scan, goes to the file set in the launchd plist. The default is `~/Library/Logs/secwatch.log`.
+- Each Slack failure message has a specific runbook entry in [operations](docs/operations.md#slack-messages-and-what-to-do).
+
+## Improving queries (adaptive rules)
+
+The agent may test one candidate query per run against the core query, on the same data. It records the result as a tracking line in Method state:
+
+```
+- experiment: edge-404-breadth | edge | win | 2026-11-28T12:00:00Z/2026-11-28T12:30:00Z
+```
+
+Nothing changes automatically. Log content is attacker-influenced, so a person approves every rule:
+
+1. Run `secwatch proposals`.
+
+   ```
+   ID                               AREA           WINS OTHER  STATUS
+   edge-404-breadth                 edge              2     1  ready
+   identity-split                   identity          1     0  needs-1-more-win
+   noise-filter                     edge              1     1  rejected
+
+   Ready to promote: edge-404-breadth
+     win 2026-11-28T12:00:00Z/2026-11-28T12:30:00Z  2026-11-28T220609+0900.md
+     win 2026-11-28T13:00:00Z/2026-11-28T13:30:00Z  2026-11-28T230000+0900.md
+
+   Next: read the Method state of those reports, copy the rule into
+   ~/.config/secwatch/playbook/adaptive-rules.md under Active rules, and commit it to your config repository.
+   ```
+
+   | Status | Meaning |
+   | --- | --- |
+   | `ready` | Wins in two non-overlapping windows. A replayed or overlapping window counts once. |
+   | `needs-1-more-win` | One independent win so far. |
+   | `rejected` | At least one `lost-coverage` result: the candidate hid suspicious evidence. Never promote it. |
+   | `no-gain` | Only `no-gain` or `inconclusive` results. |
+   | `active` | Already listed under Active rules in the adaptive rules file in use. |
+
+2. Read the Method state of the reports listed for a `ready` candidate.
+3. Add the rule under **Active rules** in `~/.config/secwatch/playbook/adaptive-rules.md`, using the rule format in that file, with the ID in backticks. The first time, start from the packaged copy:
+
+   ```sh
+   install -d -m 700 ~/.config/secwatch/playbook
+   cp "$(python3 -c 'import secwatch, pathlib; print(pathlib.Path(secwatch.__file__).parent / "playbook")')/adaptive-rules.md" \
+      ~/.config/secwatch/playbook/
+   ```
+
+4. To disable or roll back a rule, remove it from that file. The next scan uses the updated file.
+
+Keep at most three active rules. Query notes that are not rules, such as field meanings, belong in `~/.config/secwatch/playbook/datadog-queries.md`, which replaces the packaged copy in the same way.
+
+Only these two site files can be overridden. `playbook.md` and `run-instructions.md` are the contract between the runner and the agent, so they change only with a new release. Keep `~/.config/secwatch/playbook/` in git (without `slack.token`) so every rule change is reviewed and can be reverted.
+
+## Configuration
+
+`~/.config/secwatch/config.json`:
+
+| Key | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `slack_channel` | yes | — | For example `#security-alerts`. |
+| `agent_timeout_minutes` | no | `40` | 5–59. Keep it below the schedule interval. |
+| `agent` | no | `~/.local/bin/agent` | Path to Cursor Agent CLI. |
+| `workspace` | no | `/Users/Shared/secwatch/workspace` | Must be outside `$HOME`. If you change it, run `login` again, because MCP auth is per path. |
+| `state_dir` | no | `~/.local/state/secwatch` | Reports, run lock and first-run marker. Must be outside the workspace. To move it, move the existing `reports/` too, so the next scan resumes from the last checkpoint. |
+
+Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
+
+To allow another Datadog read tool, add it to `READ_TOOLS` in `src/secwatch/gate.py`, explain why it is read-only, and release a new version. Tools not listed there are denied.
+
+## Changing the schedule
+
+The default runs a scan every hour. Each run reviews everything since the previous checkpoint, so changing the interval never leaves a gap. A longer interval saves tokens because every run pays a fixed cost (reading the playbook, building the inventory, writing the report), but findings reach Slack later.
+
+When you change the interval, update these settings together:
+
+| Setting | Where | Rule |
+| --- | --- | --- |
+| Interval | `StartInterval` in the launchd plist (seconds) | The source of truth. Reload the job after editing; see [operations](docs/operations.md#schedule). |
+| Agent timeout | `agent_timeout_minutes` in `~/.config/secwatch/config.json` (5–59, default 40) | Keep it below the interval so a stuck agent is stopped before the next tick. About two-thirds of the interval works well. |
+| First window | `FIRST_WINDOW` in `src/secwatch/scanner.py` | Lookback for the very first run only, when no report exists yet. Match it to the interval. |
+| Playbook wording | "normally every hour" in the intro of `src/secwatch/playbook/playbook.md` | Wording only. It tells the agent the usual window length. |
+
+Do not change the slice size of at most 30 minutes in playbook section 5. It sets query granularity, not the schedule. A longer interval simply means more slices per run.
+
+Suggested values:
+
+| Interval | `StartInterval` | `agent_timeout_minutes` | `FIRST_WINDOW` |
+| --- | --- | --- | --- |
+| 30 min | `1800` | `20` | `timedelta(minutes=30)` |
+| 1 hour (default) | `3600` | `40` | `timedelta(hours=1)` |
+| 2 hours | `7200` | `59`, the maximum. Watch the log for timeouts. | `timedelta(hours=2)` |
+
+The timeout cap of 59 minutes is enforced in `src/secwatch/config.py`. For intervals longer than about 1.5 hours, raise that cap too, and expect long windows to take more agent time.
+
+## Tests
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -t . -v
+```
+
+The tests use a fake Cursor Agent and a mocked Slack, so they make no network calls. [acceptance-matrix](docs/acceptance-matrix.md) maps each scenario to its test.
