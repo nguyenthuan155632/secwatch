@@ -21,6 +21,7 @@ secwatch/
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
 │   ├── proposals.py           Read-only summary of adaptive experiments across reports
+│   ├── schedule.py            Installs or removes the launchd job
 │   └── playbook/              Packaged defaults
 │       ├── playbook.md        What the agent investigates and how it reports
 │       ├── datadog-queries.md Field semantics and query notes (site file, overridable)
@@ -43,49 +44,86 @@ On the machine, secwatch keeps everything outside the package:
 
 ## Requirements
 
-- macOS (launchd), `/usr/bin/python3` 3.9 or later, and zsh.
-- Cursor Agent CLI at `~/.local/bin/agent`, with a `datadog` MCP server configured in `~/.cursor/mcp.json`.
-- A Slack bot token that can post to the target channel.
+| Need | Why |
+| --- | --- |
+| macOS | The schedule uses launchd. |
+| [pipx](https://pipx.pypa.io) (`brew install pipx`) | Installs the `secwatch` command. Any Python 3.9 or later works; pipx picks one for you. |
+| A Cursor account | Cursor Agent CLI runs the investigation. |
+| A Datadog account that can read production logs | The only telemetry source. |
+| A Slack bot token with the `chat:write` scope | The bot must be a member of the target channel. |
 
 ## Install
 
-```sh
-pipx install git+https://github.com/<you>/secwatch        # or: pipx install /path/to/secwatch
-# Without pipx: /usr/bin/python3 -m pip install --user /path/to/secwatch
-secwatch --help
-```
+1. Install Cursor Agent CLI and sign in. It lands at `~/.local/bin/agent`.
 
-To run from a source checkout without installing, use `bin/secwatch` in place of `secwatch` in every command below.
+   ```sh
+   curl https://cursor.com/install -fsS | bash
+   agent login
+   ```
+
+2. Add the Datadog MCP server to `~/.cursor/mcp.json`. Use the MCP URL for your Datadog site; this one is US1.
+
+   ```json
+   {
+     "mcpServers": {
+       "datadog": { "url": "https://mcp.datadoghq.com/v1/mcp" }
+     }
+   }
+   ```
+
+   If the file already lists other servers, keep them. secwatch denies every server except `datadog` for its own runs.
+
+3. Install secwatch.
+
+   ```sh
+   brew install pipx && pipx ensurepath    # then open a new terminal
+   pipx install git+https://github.com/nguyenthuan155632/secwatch
+   secwatch --help
+   ```
+
+   To run from a source checkout without installing, use `bin/secwatch` in place of `secwatch` in the commands below. `schedule install` needs the installed command.
 
 ## Setup
 
-1. Write the operator config. Make the directory `0700` and both files `0600`.
+1. Prepare Slack. Create a Slack app with a bot user and the `chat:write` scope, install it to the workspace, and copy the bot token (`xoxb-…`). In the target channel, run `/invite @<bot name>`. Without the invite, posts fail with `not_in_channel`.
+
+2. Write the operator config. The directory is `0700` and both files are `0600`.
 
    ```sh
    install -d -m 700 ~/.config/secwatch
    printf '{\n  "slack_channel": "#security-alerts"\n}\n' > ~/.config/secwatch/config.json
    chmod 600 ~/.config/secwatch/config.json
-   # One line: the approved Slack bot token.
+   # Copy the bot token to the clipboard first. The file holds one line.
    (umask 077; pbpaste > ~/.config/secwatch/slack.token)
    ```
 
-2. Authenticate Datadog MCP for the isolated agent workspace. This is a one-time browser login. Cursor stores MCP auth per workspace path, so this login is separate from your normal Cursor login.
+3. Authenticate Datadog MCP for the isolated agent workspace. This is a one-time browser login. Cursor stores MCP auth per workspace path, so this login is separate from your normal Cursor login.
 
    ```sh
    secwatch login
    ```
 
-3. Verify the gate:
+4. Verify everything. `doctor` checks the Datadog gate and validates the Slack token with `auth.test`, which posts nothing.
 
    ```sh
    secwatch doctor
    ```
 
-4. Run a first scan by hand, then install the schedule ([operations](docs/operations.md#schedule)).
+   Expect `datadog: ready` and `slack token: valid for bot …`.
+
+5. Run a first scan by hand. It takes about 10–15 minutes and posts to the channel.
 
    ```sh
    secwatch
    ```
+
+6. Install the hourly schedule.
+
+   ```sh
+   secwatch schedule install
+   ```
+
+To uninstall: `secwatch schedule remove`, `pipx uninstall secwatch`, then delete `~/.config/secwatch`, `~/.local/state/secwatch` and `/Users/Shared/secwatch` if you no longer need the reports.
 
 ## Commands
 
@@ -94,9 +132,11 @@ Commands work from any directory.
 | Command | What it does | When to use it |
 | --- | --- | --- |
 | `secwatch` or `secwatch scan` | Runs one scan: reviews the window since the last checkpoint, publishes a report and posts to Slack. Exits quietly if another scan holds the lock. | Scheduled by launchd, or run by hand to scan now. |
-| `secwatch doctor` | Checks that Datadog MCP is `ready`, counts the allowed and denied tools and the denied MCP servers, checks that the Slack token is readable, and shows the state directory and any playbook overrides. Changes nothing. | After setup, after a `requires_authentication` failure, after changing Cursor MCP servers. |
+| `secwatch doctor` | Checks that Datadog MCP is `ready`, counts the allowed and denied tools and the denied MCP servers, validates the Slack token with `auth.test` (posts nothing), and shows the state directory and any playbook overrides. Changes nothing. | After setup, after a `requires_authentication` failure, after changing Cursor MCP servers. |
 | `secwatch login` | Opens the Datadog MCP browser login for the isolated workspace. | First setup, or when `doctor` reports `requires_authentication`. |
 | `secwatch proposals [--days N]` | Lists adaptive query experiments from the last N days of reports (default 14) and which ones are ready to promote. Read-only. | Weekly, or when a report mentions a promising experiment. |
+| `secwatch schedule install [--interval S]` | Writes `~/Library/LaunchAgents/com.secwatch.scan.plist` and loads it. It runs `secwatch scan` every S seconds (default 3600, at least 600 and longer than the agent timeout) and logs to `~/Library/Logs/secwatch.log`. Running it again replaces the job. | After setup, or to change the interval. |
+| `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To pause or uninstall. |
 | `secwatch --help` | Shows usage. | — |
 
 Exit status is `0` on success. On failure the command prints one line to stderr and exits `1`; a failed scan also posts the reason to Slack.
@@ -182,16 +222,16 @@ When you change the interval, update these settings together:
 
 | Setting | Where | Rule |
 | --- | --- | --- |
-| Interval | `StartInterval` in the launchd plist (seconds) | The source of truth. Reload the job after editing; see [operations](docs/operations.md#schedule). |
+| Interval | `secwatch schedule install --interval <seconds>` | Rewrites and reloads the launchd job. |
 | Agent timeout | `agent_timeout_minutes` in `~/.config/secwatch/config.json` (5–59, default 40) | Keep it below the interval so a stuck agent is stopped before the next tick. About two-thirds of the interval works well. |
 | First window | `FIRST_WINDOW` in `src/secwatch/scanner.py` | Lookback for the very first run only, when no report exists yet. Match it to the interval. |
 | Playbook wording | "normally every hour" in the intro of `src/secwatch/playbook/playbook.md` | Wording only. It tells the agent the usual window length. |
 
 Do not change the slice size of at most 30 minutes in playbook section 5. It sets query granularity, not the schedule. A longer interval simply means more slices per run.
 
-Suggested values:
+Suggested values. For a shorter interval, lower `agent_timeout_minutes` first, because `schedule install` refuses an interval that is not longer than the agent timeout.
 
-| Interval | `StartInterval` | `agent_timeout_minutes` | `FIRST_WINDOW` |
+| Interval | `--interval` | `agent_timeout_minutes` | `FIRST_WINDOW` |
 | --- | --- | --- | --- |
 | 30 min | `1800` | `20` | `timedelta(minutes=30)` |
 | 1 hour (default) | `3600` | `40` | `timedelta(hours=1)` |

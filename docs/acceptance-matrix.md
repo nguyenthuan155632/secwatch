@@ -42,6 +42,10 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 34 | Thread reply fails | R | Scan still succeeds, and the report is kept. | `…test_thread_failure_keeps_the_scan_successful` |
 | 35 | Main message fails | R | No thread reply is attempted. | `…test_no_thread_when_the_main_message_fails` |
 | 36 | Very long Plain summary | R | Cut at a line boundary, with a pointer to the report. | `test_report.ThreadSummaryTest.test_long_summary_is_cut_at_a_line_boundary` |
+| 37 | Slack token check | R | `doctor` calls `auth.test` only, so nothing is posted. An invalid token fails. | `test_config.NotifyTest.test_token_check_uses_auth_test_and_posts_nothing`, `…test_invalid_token_fails_the_check` |
+| 38 | Schedule install | R | The plist runs `secwatch scan` at the interval and is loaded. A reinstall unloads the old job first. | `test_schedule.ScheduleTest.test_install_writes_the_job_and_loads_it`, `…test_reinstall_unloads_the_old_job_first` |
+| 39 | Interval too short | R | Refused below 600 s, or when it is not longer than the agent timeout. No plist is written. | `…test_interval_must_exceed_the_agent_timeout_and_the_minimum` |
+| 40 | Schedule remove | R | Unloaded and deleted. Removing with nothing installed is harmless. | `…test_remove_unloads_and_deletes` |
 
 ## Agent judgment (report review)
 

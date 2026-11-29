@@ -14,32 +14,16 @@
 
 ## Schedule
 
-Schedule the `secwatch` command every 3600 s with launchd (or cron). Example `~/Library/LaunchAgents/com.example.secwatch.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.example.secwatch</string>
-  <key>ProgramArguments</key>
-  <array><string>/Users/you/.local/bin/secwatch</string></array>
-  <key>StartInterval</key><integer>3600</integer>
-  <key>RunAtLoad</key><false/>
-  <key>StandardOutPath</key><string>/Users/you/Library/Logs/secwatch.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/Library/Logs/secwatch.log</string>
-</dict>
-</plist>
-```
-
-Load or reload it after editing:
-
 ```sh
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.example.secwatch.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.secwatch.plist
+secwatch schedule install                 # every 3600 s
+secwatch schedule install --interval 7200 # replace the job with a new interval
+secwatch schedule remove                  # unload and delete the job
+launchctl print gui/$(id -u)/com.secwatch.scan | grep -E 'state|run interval'
 ```
 
-Use the absolute path from `command -v secwatch`. From a source checkout without installing, use `<checkout>/bin/secwatch` instead.
+`schedule install` writes `~/Library/LaunchAgents/com.secwatch.scan.plist`. The job runs the absolute path of the installed `secwatch` command (from `command -v secwatch`) with `scan`, and logs to `~/Library/Logs/secwatch.log`. The path is not resolved through symlinks, so `pipx upgrade` keeps it valid. The interval must be at least 600 s and longer than `agent_timeout_minutes`.
+
+To use cron or another scheduler instead, run `secwatch scan` at the same interval.
 
 Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 
@@ -55,6 +39,7 @@ Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 | *scan failed* … `exceeded …s and was stopped` | The agent timed out, and its process group was killed. | Check Datadog latency. The window is retried. |
 | **Gate**: *Blocked N tool call(s)* | The agent attempted a blocked tool. The report is still valid. | Check the reviewed telemetry for prompt-injection content. |
 | Main message with no thread reply | The report had no `## Plain summary` section, or the reply failed. The log says `Thread reply skipped` or `Thread summary not delivered`. | Nothing to fix for that scan. If replies are missing repeatedly, check the playbook section 9 table. |
+| No message at all; the log shows `Slack delivery failed (not_in_channel)` or `(invalid_auth)` | The bot is not in the channel, or the token is wrong or revoked. The report is still published. | `/invite` the bot to the channel, or replace `slack.token`. Then run `secwatch doctor`. |
 | *could not resume* | The latest report header is unreadable. | Fix or move that report. Never edit a header to skip time. |
 
 ## Common tasks
@@ -62,6 +47,6 @@ Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 - **Check the gate:** `secwatch doctor`.
 - **Approve a query refinement:** run `secwatch proposals`. For a `ready` candidate, read the Method state of the listed reports, then add the rule to `~/.config/secwatch/playbook/adaptive-rules.md`. Keep that directory in git so each change is reviewed and can be reverted.
 - **Allow another Datadog read tool:** add it to `gate.READ_TOOLS` in a new release and explain why it is read-only.
-- **Rotate the Slack token:** overwrite `slack.token` with `umask 077`, then run `doctor`.
-- **Upgrade:** `pipx upgrade secwatch` (or reinstall). Reports, config and the MCP login are outside the package, so they carry over.
+- **Rotate the Slack token:** overwrite `slack.token` with `umask 077`, then run `doctor`, which validates it with `auth.test`.
+- **Upgrade:** `pipx upgrade secwatch`, or `pipx install --force <checkout>` from a local checkout. Reports, config and the MCP login are outside the package, so they carry over.
 - **Reset the first window:** delete `first-window-start.utc` only when no report exists yet.

@@ -1,4 +1,7 @@
-"""Command line entry point: `secwatch [scan | doctor | login | proposals [--days N]]`."""
+"""Command line entry point.
+
+secwatch [scan | doctor | login | proposals [--days N] | schedule install [--interval S] | schedule remove]
+"""
 
 import argparse
 import os
@@ -7,20 +10,21 @@ from datetime import datetime
 from pathlib import Path
 
 from secwatch import config as settings
-from secwatch import gate, proposals, scanner
+from secwatch import gate, notify, proposals, scanner, schedule
 from secwatch.report import UTC
 
 
 def doctor(config):
     servers, tools = gate.preflight(config)
     rules = gate.permissions(servers, tools, Path.home())
-    config.slack_token()
+    team, user = notify.check(config.slack_token())
     print(f"workspace: {config.workspace}")
     print(f"datadog: ready, {len(gate.READ_TOOLS & tools)} read tools allowed, "
           f"{len(tools - gate.READ_TOOLS)} other Datadog tools denied")
     print(f"other MCP servers denied: {', '.join(sorted(servers - {gate.DATADOG})) or 'none'}")
     print(f"permission rules: {len(rules['allow'])} allow, {len(rules['deny'])} deny")
-    print("slack token: readable, mode 0600")
+    print(f"slack token: valid for bot `{user}` in workspace `{team}` (auth.test, nothing posted)")
+    print(f"slack channel: {config.slack_channel} (invite the bot to it, or posts fail with not_in_channel)")
     overrides = [name for name, path in scanner.playbook_files(config).items() if path.parent != scanner.PLAYBOOK]
     print(f"state: {config.state_dir}")
     print(f"playbook overrides: {', '.join(overrides) or 'none'}")
@@ -38,20 +42,39 @@ def show_proposals(config, days):
     print(proposals.render(rows, days))
 
 
+def manage_schedule(config, action, interval):
+    if action == "install":
+        path, command = schedule.install(config, interval)
+        print(f"Installed {path}: runs `{command} scan` every {interval} s, logs to {schedule.log_path()}")
+    else:
+        path = schedule.remove()
+        print(f"Removed {path}" if path else "No schedule installed")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="secwatch", description=__doc__)
-    parser.add_argument("command", nargs="?", default="scan", choices=("scan", "doctor", "login", "proposals"),
-                        help="scan (default) runs one scheduled scan; doctor checks the Datadog gate; "
+    parser = argparse.ArgumentParser(prog="secwatch", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", nargs="?", default="scan",
+                        choices=("scan", "doctor", "login", "proposals", "schedule"),
+                        help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
-                             "proposals lists adaptive experiments and rules ready to promote")
+                             "proposals lists adaptive experiments and rules ready to promote; "
+                             "schedule installs or removes the launchd job")
+    parser.add_argument("action", nargs="?", choices=("install", "remove"), help="schedule: install or remove")
     parser.add_argument("--days", type=int, default=14, help="proposals: how many days of reports to read")
+    parser.add_argument("--interval", type=int, default=schedule.DEFAULT_INTERVAL,
+                        help="schedule install: seconds between scans (default 3600)")
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
+    if (args.command == "schedule") != (args.action is not None):
+        parser.error("use `schedule install` or `schedule remove`; install/remove apply only to schedule")
     try:
         config = settings.load()
         if args.command == "proposals":
             show_proposals(config, args.days)
+        elif args.command == "schedule":
+            manage_schedule(config, args.action, args.interval)
         else:
             {"scan": scanner.run, "doctor": doctor, "login": login}[args.command](config)
     except (OSError, ValueError, RuntimeError) as error:

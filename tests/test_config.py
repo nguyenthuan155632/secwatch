@@ -77,6 +77,17 @@ class NotifyTest(unittest.TestCase):
                 notify.post("token", "#c", "hello")
         self.assertEqual(slack.call_count, 1)
 
+    def test_token_check_uses_auth_test_and_posts_nothing(self):
+        reply = io.BytesIO(b'{"ok":true,"team":"Example","user":"secwatch-bot"}')
+        with patch("secwatch.notify.urlopen", return_value=reply) as slack:
+            self.assertEqual(notify.check("token"), ("Example", "secwatch-bot"))
+        self.assertTrue(slack.call_args.args[0].full_url.endswith("/auth.test"))
+
+    def test_invalid_token_fails_the_check(self):
+        with patch("secwatch.notify.urlopen", return_value=io.BytesIO(b'{"ok":false,"error":"invalid_auth"}')):
+            with self.assertRaisesRegex(RuntimeError, "token check failed \\(invalid_auth\\)"):
+                notify.check("token")
+
 
 if __name__ == "__main__":
     unittest.main()
