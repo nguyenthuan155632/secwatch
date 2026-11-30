@@ -94,6 +94,27 @@ class SlackPreviewTest(unittest.TestCase):
         self.assertIn("*Next scan*\nResumes at 2026-11-29 00:00:00 JST.", message)
 
 
+class AddressTest(unittest.TestCase):
+    def test_ipv6_addresses_are_replaced_and_clock_times_are_kept(self):
+        from secwatch.report import without_ips
+        text = "At 21:30:00 a client at 2001:db8::8a2e:370:7334 and one at 203.0.113.9 probed ::1 until 21:45:10."
+        self.assertEqual(without_ips(text), "At 21:30:00 a client at [IP in report] and one at [IP in report] "
+                                            "probed [IP in report] until 21:45:10.")
+
+    def test_long_preview_section_is_cut(self):
+        from secwatch.report import PREVIEW_LIMIT, section_preview
+        body = "## Summary\n\n" + "\n".join(f"- finding {n} " + "x" * 80 for n in range(60)) + "\n"
+        preview = section_preview(body, "Summary")
+        self.assertLess(len(preview), PREVIEW_LIMIT + 40)
+        self.assertTrue(preview.endswith("(see the report for the rest)"))
+
+    def test_jwt_and_private_key_are_rejected(self):
+        from secwatch.report import privacy_issue
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhYmMifQ.c2lnbmF0dXJlc2ln"
+        self.assertEqual(privacy_issue(f"The header carried {jwt}"), "a credential token")
+        self.assertEqual(privacy_issue("-----BEGIN RSA PRIVATE KEY-----"), "a private key")
+
+
 class ThreadSummaryTest(unittest.TestCase):
     def test_missing_or_empty_section_gives_no_reply(self):
         self.assertEqual(thread_summary("## Summary\n\nQuiet.\n"), "")

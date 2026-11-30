@@ -3,6 +3,7 @@
 The YAML header of the latest published report is the only coverage checkpoint.
 """
 
+import ipaddress
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +21,8 @@ REQUIRED_SECTIONS = ("Summary", "Coverage", "Findings")
 PRIVATE_DATA = (
     ("an email address", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", re.I)),
     ("a credential token", re.compile(r"\b(?:xox[abposr]-|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}")),
+    ("a credential token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("a bearer credential", re.compile(r"\bbearer\s+[A-Za-z0-9._~+/-]{16,}", re.I)),
     ("a credential value", re.compile(
         r"\b(?:password|passwd|secret|api[_ -]?key|access[_ -]?token|token|cookie|session[_ -]?id)"
@@ -27,7 +30,10 @@ PRIVATE_DATA = (
     ("a raw user or account ID", re.compile(r"\b(?:user|account|customer)[_ -]?id\s*[:=]\s*[\"']?\d{3,}", re.I)),
 )
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_CANDIDATE = re.compile(r"(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])", re.I)
 THREAD_LIMIT = 3900  # Slack's recommended maximum for message text is 4,000 characters.
+PREVIEW_LIMIT = 1500  # Per section of the main message, which also carries the title, window and path.
+IP_PLACEHOLDER = "[IP in report]"
 
 
 def parse_utc(value):
@@ -75,6 +81,27 @@ def validate(report, start, end, secrets=()):
     return body, through, status
 
 
+def _ipv6(match):
+    """Replace a real IPv6 address. Clock times such as 21:30:00 have the same shape and are kept."""
+    try:
+        ipaddress.IPv6Address(match[0])
+    except ValueError:
+        return match[0]
+    return IP_PLACEHOLDER
+
+
+def without_ips(text):
+    return IPV6_CANDIDATE.sub(_ipv6, IPV4.sub(IP_PLACEHOLDER, text))
+
+
+def clip(text, limit):
+    """Cut at a line boundary when possible, so a long section cannot push the rest out of the message."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    return (head.rsplit("\n", 1)[0] if "\n" in head else head) + "\n…(see the report for the rest)"
+
+
 def jst_range(start, end):
     start, end = start.astimezone(JST), end.astimezone(JST)
     end_format = "%H:%M:%S" if start.date() == end.date() else "%Y-%m-%d %H:%M:%S"
@@ -90,8 +117,8 @@ def section_preview(body, heading):
     paragraph = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", paragraph)
     lines = paragraph.splitlines()
     if lines and all(line.startswith("- ") for line in lines):
-        return "\n".join(f"• {line[2:]}" for line in lines)
-    return " ".join(lines)
+        return clip("\n".join(f"• {line[2:]}" for line in lines), PREVIEW_LIMIT)
+    return clip(" ".join(lines), PREVIEW_LIMIT)
 
 
 def slack_summary(body, start, end, through, status, path):
@@ -118,7 +145,7 @@ def slack_summary(body, start, end, through, status, path):
         sections.append(f"*Next scan*\nResumes at {through.astimezone(JST):%Y-%m-%d %H:%M:%S} JST.")
     sections.append(f"*Report*\n`{path}`")
     header = f"*{title}*\n_{jst_range(start, end)}_"
-    return IPV4.sub("[IP in report]", "\n\n".join([header, *sections]))
+    return without_ips("\n\n".join([header, *sections]))
 
 
 def thread_summary(body):
@@ -129,6 +156,4 @@ def thread_summary(body):
         return ""
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", text)
     text = re.sub(r"^- ", "• ", text, flags=re.M)
-    if len(text) > THREAD_LIMIT:
-        text = text[:THREAD_LIMIT].rsplit("\n", 1)[0] + "\n…(see the report for the rest)"
-    return IPV4.sub("[IP in report]", f"_Plain-English summary_\n\n{text}")
+    return without_ips(f"_Plain-English summary_\n\n{clip(text, THREAD_LIMIT)}")

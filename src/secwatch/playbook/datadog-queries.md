@@ -5,7 +5,7 @@ Field semantics and query patterns observed in this deployment's production tele
 ## Connector
 
 - Server `datadog` (`https://mcp.datadoghq.com/v1/mcp`). Main log tools are `analyze_datadog_logs` (DDSQL) and `search_datadog_logs`. Only read tools are permitted. The runner lists them in `READ_TOOLS` in `gate.py`.
-- No dedicated Security Signals reader is currently exposed, so Signals stays out of the assigned checks. See playbook section 4.
+- Security Signals, security findings and threat-intelligence indicators are readable only when the MCP URL requests the `security` toolset (`…/v1/mcp?toolsets=core,security`). Without it no Signals reader is exposed and Signals stays out of the assigned checks. See playbook section 4.
 
 ## Sources
 

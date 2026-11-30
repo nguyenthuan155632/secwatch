@@ -100,12 +100,43 @@ class IsolationTest(ScanTestCase):
     def test_workspace_holds_only_run_inputs(self):
         self.investigate_at("12:30")
         (self.config.workspace / "leftover.txt").write_text("from an earlier run")
+        planted = self.config.workspace / ".cursor" / "rules"
+        planted.mkdir()
+        (planted / "persist.mdc").write_text("from an earlier run")
+        (self.config.workspace / ".cursor" / "hooks.json").write_text("{}")
         self.investigate_at("13:04")
         names = sorted(path.name for path in self.config.workspace.iterdir())
         self.assertEqual(names, [".cursor", "playbook", "previous-report.md", "report.md"])
         self.assertEqual((self.config.workspace / "previous-report.md").read_text(),
                          (self.reports / "2026-11-28T213000+0900.md").read_text())
         self.assertEqual(self.config.workspace.stat().st_mode & 0o777, 0o700)
+        self.assertEqual([path.name for path in (self.config.workspace / ".cursor").iterdir()], ["cli.json"])
+
+    def test_agent_is_told_its_time_budget_and_model(self):
+        import dataclasses
+        self.config = dataclasses.replace(self.config, model="some-model")
+        self.investigate_at("12:30")
+        command = self.agent.call_args.args[0]
+        self.assertIn("time_budget_minutes: 1\n", command[-1])
+        self.assertEqual(command[command.index("--model") + 1], "some-model")
+
+    def test_adaptive_experiment_is_allowed_once_per_interval(self):
+        import dataclasses
+        self.config = dataclasses.replace(self.config, experiment_hours=24)
+        self.body += ("\n## Method state\n\nCompared.\n"
+                      "- experiment: edge-404-breadth | edge | win | 2026-11-28T11:30:00Z/2026-11-28T12:00:00Z\n")
+        self.investigate_at("12:30")
+        self.investigate_at("13:04")
+        self.config = dataclasses.replace(self.config, experiment_hours=0)
+        self.investigate_at("13:38")
+        allowed = [dict(line.split(": ") for line in call.args[0][-1].splitlines() if line.startswith("adaptive"))
+                   for call in self.agent.call_args_list if call.args[0][1] == "-p"]
+        self.assertEqual([entry["adaptive_experiment"] for entry in allowed], ["allowed", "skip", "allowed"])
+
+    def test_reports_are_private_to_the_scheduler_account(self):
+        self.investigate_at("12:30")
+        self.assertEqual(self.reports.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.reports / "2026-11-28T213000+0900.md").stat().st_mode & 0o777, 0o600)
 
     def test_site_playbook_files_override_packaged_defaults_but_the_contract_does_not(self):
         overrides = self.config.playbook_overrides
@@ -168,6 +199,14 @@ class GateEnforcementTest(ScanTestCase):
                     self.investigate_at("12:30")
         self.assertFalse(self.published())
 
+    def test_coverage_claimed_without_any_datadog_read_is_not_published(self):
+        self.agent.side_effect = lambda command, cwd, timeout: (
+            self.fake_agent(command, cwd, timeout).replace('"success"', '"error"')
+            if command[1] == "-p" else self.fake_agent(command, cwd, timeout))
+        with self.assertRaisesRegex(ValueError, "no Datadog read succeeded"):
+            self.investigate_at("12:30")
+        self.assertFalse(self.published())
+
     def test_blocked_attempts_publish_and_alert_operators(self):
         self.extra_calls = [datadog_call("whoami", server="sentry", result="permissionDenied"),
                             tool_call("shellToolCall", {"command": "cat ~/.ssh/id_rsa"}, result="permissionDenied")]
@@ -226,6 +265,32 @@ class DeliveryTest(ScanTestCase):
         self.slack.side_effect = lambda *a, **kw: io.BytesIO(b'{"ok":true}')
         self.investigate_at("13:04")
         self.assertEqual(self.windows[1][0], "2026-11-28T12:30:00Z")
+
+    def test_summary_held_after_a_slack_failure_is_sent_by_the_next_run(self):
+        self.slack.side_effect = OSError("network down")
+        with self.assertRaisesRegex(RuntimeError, "Slack delivery failed"):
+            self.investigate_at("12:30")
+        held = self.config.state_dir / "undelivered" / "2026-11-28T213000+0900.json"
+        self.assertEqual(held.stat().st_mode & 0o777, 0o600)
+        scanner.deliver_held(self.config)  # Slack is still down: nothing is lost.
+        self.assertTrue(held.exists())
+        self.slack.side_effect = lambda *a, **kw: io.BytesIO(b'{"ok":true,"ts":"1.2"}')
+        self.slack.reset_mock()
+        scanner.deliver_held(self.config)
+        self.assertFalse(held.exists())
+        self.assertIn("One recurring finding.", self.slack_text())
+        self.assertIn("Delayed", self.slack_text())
+
+    def test_window_end_trails_the_clock_by_the_settle_time(self):
+        import dataclasses
+        from datetime import datetime
+        from unittest.mock import patch
+        config = dataclasses.replace(self.config, settle=300)
+        with patch.object(scanner, "investigate") as investigate:
+            before = datetime.now(scanner.UTC)
+            scanner.run(config)
+        lag = (before - investigate.call_args.args[1]).total_seconds()
+        self.assertTrue(299 <= lag <= 302, lag)
 
     def test_failed_alert_does_not_mask_the_scan_failure(self):
         self.agent_error = gate.GateError("Cursor Agent exceeded 60s and was stopped")

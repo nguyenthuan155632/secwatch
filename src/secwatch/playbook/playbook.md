@@ -23,16 +23,18 @@ Keep these out of the report: keys, passwords, tokens, cookies, session IDs, aut
 
 ## 3. Inputs and order of work
 
-The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`) and `draft_path`. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
+The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes` and `adaptive_experiment` (`allowed` or `skip`). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
 
 Work in this order:
 
-1. Confirm Datadog access with a production-scoped count for the window, and keep it as part of the inventory.
+1. In the first round, in parallel: confirm Datadog access with a production-scoped count for the window (keep it as part of the inventory), and load the `datadog/logs` and `datadog/ddsql` skills directly by name. Skip skill listing and searching unless a load fails. Whether a Signals reader exists is visible in the tool list, so no skill lookup is needed for it.
 2. Discover current production services and sources.
 3. Complete the five independent core checks in section 6.
 4. Verify credible candidates, and correlate material findings across areas.
 5. Write the report.
-6. Spend any remaining time on at most one adaptive experiment.
+6. When `adaptive_experiment` is `allowed`, spend any remaining time on at most one adaptive experiment. When it is `skip`, run none and write `none` for the experiment in Method state.
+
+Speed matters: every round costs time, whatever it contains. Plan each step's queries together and send all independent reads of that step as parallel tool calls in one turn, for example the five core passes of a slice, or the same pass across slices. Go sequential only when a query depends on an earlier result. Prefer one grouped aggregation (by service, source, outcome and time bucket) over several narrow ones. Write the report in one write, not in pieces.
 
 Reserve time to write the report. If time runs short, record the exact outstanding checks and intervals and write a truthful `partial` or `unavailable` report. A credible high-impact candidate may receive one bounded verification before the remaining core checks.
 
@@ -44,11 +46,11 @@ Reserve time to write the report. If time runs short, record the exact outstandi
 - For each material query, record a reproducible description with tool, source, filter, bounds, fields, grouping and aggregation. Check limits, truncation and sampling. Recover truncated groups with smaller time or service partitions. Unrecovered truncation is incomplete coverage. Samples and top-N lists cannot prove absence.
 - Build the inventory by service, source and short time bucket. Before trusting negatives, check low-volume identity, admin, audit, storage and cloud feeds. Investigate unexpected zero or reduced counts. A zero counts as negative evidence only when the source, field, filter, bounds and execution are verified. Zero Security Signals never replaces application and audit checks.
 
-**Security Signals.** Include Signals only when the connector exposes a dedicated Signals reader. Otherwise leave Signals out of the assigned checks, note it in Telemetry health and scope conclusions to the reviewed logs and audit telemetry. A missing reader does not affect scan status.
+**Security Signals.** Include Signals only when the connector exposes a dedicated Signals reader (`search_datadog_security_signals`, `analyze_datadog_security_signals`). When it does, read the Signals for the window first and use them as leads for the five passes, then check security findings and matched threat-intelligence indicators if those readers are exposed too. A Signal is a lead to verify in the underlying telemetry, and a suppressed or absent Signal proves nothing. Never triage, assign, mute or suppress. Otherwise leave Signals out of the assigned checks, note it in Telemetry health and scope conclusions to the reviewed logs and audit telemetry. A missing reader does not affect scan status.
 
 ## 5. Coverage and checkpoint
 
-Cover the window oldest first in contiguous slices of at most 30 minutes. For every slice, track source, area, interval, outcome and limitation. Use these states: reviewed, verified zero, unavailable, missing expected telemetry, query failure, truncated, delayed ingestion, inconclusive.
+Cover the window oldest first in contiguous slices of at most 30 minutes. A slice may extend to 60 minutes when the inventory shows volume and source mix in line with the previous report and no candidate is open in it, provided every aggregation over it still buckets time at 5 minutes or finer so short bursts stay visible. Split back to 30 minutes or less as soon as a result is truncated, a bucket stands out, or a candidate appears. For every slice, track source, area, interval, outcome and limitation. Use these states: reviewed, verified zero, unavailable, missing expected telemetry, query failure, truncated, delayed ingestion, inconclusive.
 
 `reviewed_through_utc` is the end of the last contiguously reviewed interval. It stops at the start of the first unresolved required slice, even when later slices were reviewed. Report later slices separately under Outstanding coverage. A failed query, a missing expected audit feed or an unfinished required check leaves its slice outstanding. Known material ingestion delay also leaves the slice outstanding.
 
@@ -90,7 +92,7 @@ Test plausible explanations such as retries, session expiry, scheduled jobs and 
 
 ## 8. Adaptive improvement
 
-Core checks always run. After the report content is complete, you may run at most one experiment that compares a candidate query with the core query on the same slice and population. Record fields, denominators, cost, new evidence and any suspicious candidates the candidate missed. Reducing volume alone is not a gain. A noise filter needs positive evidence that suspicious coverage stays visible.
+Core checks always run. After the report content is complete, and only when the `adaptive_experiment` input is `allowed`, you may run at most one experiment that compares a candidate query with the core query on the same slice and population. Record fields, denominators, cost, new evidence and any suspicious candidates the candidate missed. Reducing volume alone is not a gain. A noise filter needs positive evidence that suspicious coverage stays visible.
 
 Describe the experiment in prose in Method state. Then end that description with exactly one tracking line, on a line by itself:
 

@@ -38,11 +38,13 @@ The agent has exactly one way to reach production data: the `datadog` MCP server
 1. **Preflight.** The scan stops before the agent starts unless Datadog MCP is `ready` for the workspace and exposes the required log tools. Server and tool inventories are read on every run.
 2. **Permissions.** The runner generates `.cursor/cli.json`. Deny rules always win over allow rules.
    - Allow: `Read(**)`, `Write(report.md)`, `Mcp(datadog:<read tool>)`.
-   - Deny: `Shell(*)`, `WebFetch(*)`, `Read(~/**)`, `Write(~/**)`, `Mcp(plugin-*:*)`, every other MCP server from the live list, and every Datadog tool outside `READ_TOOLS`. That last group includes `execute_code*`, `_dd_wfd` (URL fetch), `submit_mcp_feedback`, and dashboard and notebook writes.
+   - The agent runs with `--force`, which lets it use anything that is not denied. The allow list documents intent. The deny list is what prevents, and the audit covers what a deny list cannot enumerate.
+   - Deny: `Shell(*)`, `WebFetch(*)`, `Read(~/**)`, `Write(~/**)`, writes to the run inputs (`.cursor/**`, `playbook/**`, `previous-report.md`), `Mcp(plugin-*:*)`, every other MCP server from the live list, and every Datadog tool outside `READ_TOOLS`. That last group includes `execute_code*`, `_dd_wfd` (URL fetch), `submit_mcp_feedback`, and dashboard and notebook writes.
    - New servers and new Datadog tools are denied automatically.
    - The workspace sits outside the home directory, so `Read(~/**)` covers reports, the source checkout, `~/.cursor`, `~/.ssh` and `~/.config/secwatch` in one rule.
 3. **Audit.** `gate.audit` parses the agent's `stream-json` tool calls.
-   - Rejected: any *successful* call that is not one of a Datadog read tool, a read inside the workspace, or the draft write. Unknown tool kinds count as violations, so the audit fails closed. A rejected report is never published, and the window is retried.
+   - Rejected: any *successful* call that is not one of a Datadog read tool, a read inside the workspace, or the draft write. Paths are resolved the way the agent's tools resolve them, so relative, `..` and `~` paths and symlinks are all checked, while search text is not mistaken for a path.
+   - Rejected: a draft that claims reviewed coverage when no Datadog read succeeded. Unknown tool kinds count as violations, so the audit fails closed. A rejected report is never published, and the window is retried.
    - Reported: *blocked* attempts go to Slack under **Gate** as a possible prompt-injection indicator. They do not fail the scan, so injected log content cannot stop scanning.
 
 Any single layer blocks shell, other MCP servers and file escapes. All three must fail together before data leaves through an unapproved path.
@@ -65,5 +67,7 @@ Each experiment ends with a structured `- experiment: <id> | <area> | <result> |
 ## Known limits
 
 - The gate restricts *which* Datadog tools run, but not their arguments. The playbook requires `env:production` and window bounds, and those are prompt-enforced. Datadog API credentials should be read-only at the Datadog role level, too.
-- The runner trusts the scheduler account and the OS. Another process running as the same user can tamper with the workspace between runs. The workspace is reset each run, and reports are written with `link()`.
+- The runner trusts the scheduler account and the OS. Another process running as the same user can tamper with the workspace between runs. The workspace is reset each run, including `.cursor/`, so rules, hooks or MCP server definitions written there cannot persist into the next run. Reports are written with `link()`, mode `0600`.
+- The agent still loads the scheduler account's global Cursor configuration (`~/.cursor/mcp.json`, `hooks.json`, rules and skills), and Cursor keeps full agent transcripts, including raw tool output, under `~/.cursor/projects/`. The privacy gate covers reports and Slack only.
+- The audit runs after the agent exits. A read outside the workspace and outside home (for example `/etc`) is detected and the report is discarded, but it is not prevented.
 - `stream-json` field names (`mcpToolCall.serverIdentifier`, `toolName`, `result.success`) come from the Cursor CLI. A format change makes the audit fail closed, not open.

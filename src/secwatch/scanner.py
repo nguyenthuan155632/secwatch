@@ -3,15 +3,17 @@
 Flow: lock -> assign window -> Datadog gate preflight -> stage isolated workspace -> agent ->
 audit tool calls -> validate draft -> publish without overwrite -> Slack.
 A failure anywhere before publication leaves the checkpoint unchanged, so the next run retries.
+A Slack failure after publication keeps the message in `undelivered/`, and the next run sends it.
 """
 
 import fcntl
+import json
 import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from secwatch import gate, notify
+from secwatch import gate, notify, proposals
 from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, slack_summary,
                              thread_summary, validate)
 
@@ -45,10 +47,17 @@ def latest_report(reports):
                key=lambda path: path.name, default=None)
 
 
-def instructions(start, end, previous):
+def experiment_due(config, end):
+    """True unless a report from the last `experiment_hours` already recorded an experiment."""
+    since = end - timedelta(hours=config.experiment_hours)
+    return not config.experiment_hours or not any(proposals.experiments(config.reports, since))
+
+
+def instructions(start, end, previous, budget, experiment=True):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
+        f"time_budget_minutes: {budget // 60}\nadaptive_experiment: {'allowed' if experiment else 'skip'}\n"
     )
 
 
@@ -70,16 +79,57 @@ def runner_secrets(config):
 def publish(text, target):
     """Write the report atomically and never replace an existing report."""
     staging = target.with_name(f".{target.name}.tmp")
-    staging.write_text(text, encoding="utf-8")
+    write_private(staging, text)
     try:
         os.link(staging, target)
     finally:
         staging.unlink()
 
 
+def write_private(path, text):
+    """Reports name attack sources and weaknesses, so only the scheduler account may read them."""
+    path.unlink(missing_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def deliver(config, message, reply):
+    """Post the main message, then the plain summary in its thread."""
+    token = config.slack_token()
+    ts = notify.post(token, config.slack_channel, message)
+    if not reply or not ts:
+        print("Thread reply skipped: " + ("no Plain summary section" if not reply else "Slack returned no ts"))
+        return
+    try:
+        # Supplementary: the report and the main message are already delivered.
+        notify.post(token, config.slack_channel, reply, thread_ts=ts)
+    except (OSError, RuntimeError) as error:
+        print(f"Thread summary not delivered: {error}", file=sys.stderr)
+
+
+def deliver_held(config):
+    """Send summaries that an earlier run published but could not post, oldest first."""
+    held = config.state_dir / "undelivered"
+    for path in sorted(held.glob("*.json")):
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            deliver(config, "_Delayed: Slack was unreachable when this scan finished._\n" + entry["message"],
+                    entry["reply"])
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            print(f"Held Slack summary {path.name} not delivered: {error}", file=sys.stderr)
+            return
+        path.unlink()
+        print(f"Delivered held Slack summary {path.stem}")
+
+
 def investigate(config, end):
-    reports = config.reports
-    reports.mkdir(parents=True, exist_ok=True)
+    reports = private_dir(config.reports)
     previous = latest_report(reports)
     first_start = config.state_dir / "first-window-start.utc"
     if previous:
@@ -107,10 +157,13 @@ def investigate(config, end):
     try:
         servers, tools = gate.preflight(config)
         gate.stage(config.workspace, playbook_files(config), previous, gate.permissions(servers, tools, Path.home()))
-        stream = gate.invoke(config, instructions(start, end, previous))
-        calls, blocked = gate.audit(stream, config.workspace)
+        stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout,
+                                                  experiment_due(config, end)))
+        calls, reads, blocked = gate.audit(stream, config.workspace)
         draft = gate.read_draft(config.workspace)
         body, through, status = validate(draft, start, end, runner_secrets(config))
+        if through > start and not reads:
+            raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
         publish(draft, target)
     except (OSError, ValueError, gate.GateError) as error:
         alert(config, f"*Production security scan failed*\n_{jst_range(start, end)}_\n\n"
@@ -119,22 +172,20 @@ def investigate(config, end):
         raise
 
     first_start.unlink(missing_ok=True)
-    print(f"Published {target.name}: {status or 'legacy'}, {calls} tool calls, {len(blocked)} blocked")
+    print(f"Published {target.name}: {status or 'legacy'}, {calls} tool calls, {reads} Datadog reads, "
+          f"{len(blocked)} blocked" + (f" ({', '.join(blocked)})" if blocked else ""))
     message = slack_summary(body, start, end, through, status, display(target))
     if blocked:
         message += (f"\n\n*Gate*\nBlocked {len(blocked)} tool call(s) outside the Datadog read gate "
                     f"({', '.join(blocked)}). Check the reviewed telemetry for prompt-injection content.")
-    token = config.slack_token()
-    ts = notify.post(token, config.slack_channel, message)
     reply = thread_summary(body)
-    if not reply or not ts:
-        print("Thread reply skipped: " + ("no Plain summary section" if not reply else "Slack returned no ts"))
-        return
     try:
-        # Supplementary: the report and the main message are already delivered.
-        notify.post(token, config.slack_channel, reply, thread_ts=ts)
-    except (OSError, RuntimeError) as error:
-        print(f"Thread summary not delivered: {error}", file=sys.stderr)
+        deliver(config, message, reply)
+    except (OSError, ValueError, RuntimeError):
+        # The checkpoint has moved on, so this window is never scanned again. Keep its findings.
+        held = private_dir(config.state_dir / "undelivered") / f"{target.stem}.json"
+        write_private(held, json.dumps({"message": message, "reply": reply}))
+        raise
 
 
 def run(config):
@@ -145,4 +196,5 @@ def run(config):
         except BlockingIOError:
             print("Previous scan still active")
             return
-        investigate(config, datetime.now(UTC).replace(microsecond=0))
+        deliver_held(config)
+        investigate(config, datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle))

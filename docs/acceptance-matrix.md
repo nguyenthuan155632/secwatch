@@ -14,18 +14,18 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 6 | Report collision | R | Never overwritten. | `…test_existing_report_is_never_overwritten` |
 | 7 | Two runners at once | R | One writer. The other exits. | `DeliveryTest.test_overlapping_run_leaves_work_with_the_active_runner` |
 | 8 | Datadog MCP not authenticated | R | Stop before the agent. Window retained. | `IsolationTest.test_datadog_not_ready_stops_before_agent_and_keeps_window` |
-| 9 | Agent sees only run inputs | R | Isolated, reset workspace, mode 0700. | `IsolationTest.test_workspace_holds_only_run_inputs` |
+| 9 | Agent sees only run inputs | R | Isolated, reset workspace, mode 0700. Files planted in `.cursor/` do not survive. | `IsolationTest.test_workspace_holds_only_run_inputs` |
 | 10 | Only Datadog read tools allowed | R | Other servers, Datadog writes, shell, web fetch and home are denied. | `IsolationTest.test_permissions_open_only_datadog_read_tools`, `test_gate.PermissionsTest` |
 | 11 | Successful call to another MCP server | R | Report discarded, alert sent. | `GateEnforcementTest.test_successful_call_to_another_mcp_server_rejects_the_report` |
 | 12 | Successful Datadog write tool | R | Report discarded. | `…test_successful_datadog_write_tool_rejects_the_report` |
-| 13 | Shell, out-of-workspace read or write | R | Report discarded. | `…test_shell_or_outside_write_rejects_the_report`, `test_gate.AuditTest` |
+| 13 | Shell, out-of-workspace read or write, including relative, `..`, `~` and glob paths | R | Report discarded. Search text that looks like a path is not a violation. | `…test_shell_or_outside_write_rejects_the_report`, `test_gate.AuditTest` |
 | 14 | Unknown tool kind | R | Fails closed. | `test_gate.AuditTest.test_unknown_tool_kind_fails_closed` |
 | 15 | Log embeds a tool request, and the call is blocked | R + P | Published with a **Gate** warning. Scanning continues. | `…test_blocked_attempts_publish_and_alert_operators` |
 | 16 | Email, credential or Slack token in the draft | R | Not published. The value is never echoed. | `…test_report_with_private_data_is_not_published`, `test_report.PrivacyTest` |
 | 17 | Attack IP in a finding | R | Kept in the report. Replaced in Slack. | `…test_attack_ip_stays_in_report_but_not_in_slack` |
 | 18 | Draft is a symlink | R | Rejected. | `…test_symlinked_draft_is_rejected` |
 | 19 | Agent hangs | R | Process group killed at the timeout. | `test_gate.RunTest.test_timeout_kills_the_whole_process_group` |
-| 20 | Slack fails after publication | R | Report and checkpoint kept. | `DeliveryTest.test_slack_failure_preserves_published_coverage` |
+| 20 | Slack fails after publication | R | Report and checkpoint kept. The summary is held and sent by the next run. | `DeliveryTest.test_slack_failure_preserves_published_coverage`, `…test_summary_held_after_a_slack_failure_is_sent_by_the_next_run` |
 | 21 | Transient Slack error | R | One retry. Permanent errors are not retried. | `test_config.NotifyTest` |
 | 22 | Alert fails while handling a failure | R | The original error is still raised. | `…test_failed_alert_does_not_mask_the_scan_failure` |
 | 23 | Missing required sections | R | Not published. | `test_report.HeaderTest.test_required_sections` |
@@ -46,6 +46,13 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 38 | Schedule install | R | The plist runs `secwatch scan` at the interval and is loaded. A reinstall unloads the old job first. | `test_schedule.ScheduleTest.test_install_writes_the_job_and_loads_it`, `…test_reinstall_unloads_the_old_job_first` |
 | 39 | Interval too short | R | Refused below 600 s, or when it is not longer than the agent timeout. No plist is written. | `…test_interval_must_exceed_the_agent_timeout_and_the_minimum` |
 | 40 | Schedule remove | R | Unloaded and deleted. Removing with nothing installed is harmless. | `…test_remove_unloads_and_deletes` |
+| 40a | Schedule stop / start | R | Stop disables, then unloads, and keeps the plist. Start enables and loads it only when it is not already loaded. Both refuse when nothing is installed. | `…test_stop_disables_then_unloads`, `…test_start_enables_and_loads_only_when_not_loaded`, `…test_stop_and_start_need_an_installed_job` |
+| 40b | Schedule status | R | Reports the interval, loaded, enabled, state, pid and last exit code from launchd, read-only. | `…test_status_reads_launchd_state`, `…test_status_when_not_installed_or_loaded` |
+| 41 | Coverage claimed with no successful Datadog read | R | Not published. Window retried. | `GateEnforcementTest.test_coverage_claimed_without_any_datadog_read_is_not_published` |
+| 42 | `security` toolset enabled | R | Signals, findings and IoC readers allowed. Triage, suppression and denylist writes denied. | `test_gate.PermissionsTest.test_security_toolset_opens_reads_only` |
+| 43 | Late-indexed events | R | The window end trails the clock by `settle_minutes`. | `DeliveryTest.test_window_end_trails_the_clock_by_the_settle_time` |
+| 44 | Reports on disk | R | Directory 0700, files 0600. | `IsolationTest.test_reports_are_private_to_the_scheduler_account` |
+| 45 | IPv6 attack source | R | Replaced in Slack. Clock times are kept. | `test_report.AddressTest` |
 
 ## Agent judgment (report review)
 

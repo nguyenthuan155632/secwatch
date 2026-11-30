@@ -21,7 +21,7 @@ secwatch/
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
 │   ├── proposals.py           Read-only summary of adaptive experiments across reports
-│   ├── schedule.py            Installs or removes the launchd job
+│   ├── schedule.py            Installs, starts, stops or removes the launchd job
 │   └── playbook/              Packaged defaults
 │       ├── playbook.md        What the agent investigates and how it reports
 │       ├── datadog-queries.md Field semantics and query notes (site file, overridable)
@@ -39,7 +39,7 @@ On the machine, secwatch keeps everything outside the package:
 | Path | Contents |
 | --- | --- |
 | `~/.config/secwatch/` | `config.json`, `slack.token`, and optional site playbook files in `playbook/` |
-| `~/.local/state/secwatch/` | `reports/`, `run.lock`, first-run marker |
+| `~/.local/state/secwatch/` | `reports/` (mode `0700`), `undelivered/` Slack summaries waiting for a retry, `run.lock`, first-run marker |
 | `/Users/Shared/secwatch/workspace/` | Isolated agent workspace, reset every run |
 
 ## Requirements
@@ -66,10 +66,12 @@ On the machine, secwatch keeps everything outside the package:
    ```json
    {
      "mcpServers": {
-       "datadog": { "url": "https://mcp.datadoghq.com/v1/mcp" }
+       "datadog": { "url": "https://mcp.datadoghq.com/v1/mcp?toolsets=core,security" }
      }
    }
    ```
+
+   `toolsets=core,security` adds Datadog's Security Signals, security findings and threat-intelligence readers to the default log, trace and metric tools. secwatch allows only the read tools of either toolset. Without the parameter the scan still runs, on logs and traces alone.
 
    If the file already lists other servers, keep them. secwatch denies every server except `datadog` for its own runs.
 
@@ -136,7 +138,10 @@ Commands work from any directory.
 | `secwatch login` | Opens the Datadog MCP browser login for the isolated workspace. | First setup, or when `doctor` reports `requires_authentication`. |
 | `secwatch proposals [--days N]` | Lists adaptive query experiments from the last N days of reports (default 14) and which ones are ready to promote. Read-only. | Weekly, or when a report mentions a promising experiment. |
 | `secwatch schedule install [--interval S]` | Writes `~/Library/LaunchAgents/com.secwatch.scan.plist` and loads it. It runs `secwatch scan` every S seconds (default 3600, at least 600 and longer than the agent timeout) and logs to `~/Library/Logs/secwatch.log`. Running it again replaces the job. | After setup, or to change the interval. |
-| `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To pause or uninstall. |
+| `secwatch schedule stop` | Disables and unloads the job but keeps the plist. It stays stopped across logins and reboots. A scan in progress is terminated, and its window is retried later. | To pause scans. |
+| `secwatch schedule start` | Enables and loads a stopped job. The next scan runs after one interval. | To resume after `stop`. |
+| `secwatch schedule status` | Shows the interval, whether launchd has the job loaded and enabled, whether a scan is running, and the last exit code. Changes nothing. | To check the schedule. |
+| `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To uninstall. |
 | `secwatch --help` | Shows usage. | — |
 
 Exit status is `0` on success. On failure the command prints one line to stderr and exits `1`; a failed scan also posts the reason to Slack.
@@ -227,7 +232,7 @@ When you change the interval, update these settings together:
 | First window | `FIRST_WINDOW` in `src/secwatch/scanner.py` | Lookback for the very first run only, when no report exists yet. Match it to the interval. |
 | Playbook wording | "normally every hour" in the intro of `src/secwatch/playbook/playbook.md` | Wording only. It tells the agent the usual window length. |
 
-Do not change the slice size of at most 30 minutes in playbook section 5. It sets query granularity, not the schedule. A longer interval simply means more slices per run.
+Do not change the slice sizes in playbook section 5 (30 minutes, or 60 for a quiet slice with 5-minute buckets). They set query granularity, not the schedule. A longer interval simply means more slices per run.
 
 Suggested values. For a shorter interval, lower `agent_timeout_minutes` first, because `schedule install` refuses an interval that is not longer than the agent timeout.
 

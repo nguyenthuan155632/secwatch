@@ -1,6 +1,7 @@
 """Command line entry point.
 
-secwatch [scan | doctor | login | proposals [--days N] | schedule install [--interval S] | schedule remove]
+secwatch [scan | doctor | login | proposals [--days N]
+          | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
 """
 
 import argparse
@@ -46,6 +47,25 @@ def manage_schedule(config, action, interval):
     if action == "install":
         path, command = schedule.install(config, interval)
         print(f"Installed {path}: runs `{command} scan` every {interval} s, logs to {schedule.log_path()}")
+    elif action == "start":
+        started = schedule.start()
+        print("Started: the next scan runs after one interval (`secwatch scan` to scan now)" if started
+              else "Already running")
+    elif action == "stop":
+        path = schedule.stop()
+        print(f"Stopped and disabled {path.name}; it stays stopped across logins until `secwatch schedule start`")
+    elif action == "status":
+        info = schedule.status()
+        if not info["installed"]:
+            print("Not installed (`secwatch schedule install`)")
+            return
+        print(f"plist: {info['plist']}, every {info['interval']} s")
+        print(f"launchd: {'loaded' if info['loaded'] else 'not loaded'}, "
+              f"{'enabled' if info['enabled'] else 'disabled (stopped)'}")
+        if info["loaded"]:
+            print(f"job: {info['state']}" + (f", pid {info['pid']}" if info["pid"] else "")
+                  + f", last exit code {info['last_exit']}")
+        print(f"log: {schedule.log_path()}")
     else:
         path = schedule.remove()
         print(f"Removed {path}" if path else "No schedule installed")
@@ -59,8 +79,9 @@ def main(argv=None):
                         help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
                              "proposals lists adaptive experiments and rules ready to promote; "
-                             "schedule installs or removes the launchd job")
-    parser.add_argument("action", nargs="?", choices=("install", "remove"), help="schedule: install or remove")
+                             "schedule installs, starts, stops, shows or removes the launchd job")
+    parser.add_argument("action", nargs="?", choices=("install", "start", "stop", "status", "remove"),
+                        help="schedule: install, start, stop, status or remove")
     parser.add_argument("--days", type=int, default=14, help="proposals: how many days of reports to read")
     parser.add_argument("--interval", type=int, default=schedule.DEFAULT_INTERVAL,
                         help="schedule install: seconds between scans (default 3600)")
@@ -68,7 +89,7 @@ def main(argv=None):
     if args.days < 1:
         parser.error("--days must be at least 1")
     if (args.command == "schedule") != (args.action is not None):
-        parser.error("use `schedule install` or `schedule remove`; install/remove apply only to schedule")
+        parser.error("use `schedule install|start|stop|status|remove`; those actions apply only to schedule")
     try:
         config = settings.load()
         if args.command == "proposals":

@@ -1,4 +1,8 @@
-"""Install or remove the launchd job that runs `secwatch scan` on a fixed interval."""
+"""Install, stop, start, inspect or remove the launchd job that runs `secwatch scan` on a fixed interval.
+
+`stop` disables the job as well as unloading it, so it stays stopped across logins and reboots
+until `start` (or a reinstall) enables it again.
+"""
 
 import os
 import plistlib
@@ -39,9 +43,34 @@ def render(command, interval, home=None):
     })
 
 
-def _launchctl(*args, check=True):
-    domain = f"gui/{os.getuid()}"
-    return subprocess.run(["launchctl", args[0], domain, *args[1:]], capture_output=True, text=True, check=check)
+def domain():
+    return f"gui/{os.getuid()}"
+
+
+def service():
+    return f"{domain()}/{LABEL}"
+
+
+def _launchctl(verb, target, *args, check=True):
+    return subprocess.run(["launchctl", verb, target, *args], capture_output=True, text=True, check=check)
+
+
+def _bootstrap(path):
+    try:
+        _launchctl("bootstrap", domain(), str(path))
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"launchctl bootstrap failed: {(error.stderr or '').strip() or error.returncode}") from None
+
+
+def _installed(home):
+    path = plist_path(home)
+    if not path.exists():
+        raise ValueError("No schedule installed. Run `secwatch schedule install` first.")
+    return path
+
+
+def _loaded():
+    return _launchctl("print", service(), check=False).returncode == 0
 
 
 def install(config, interval=DEFAULT_INTERVAL, home=None):
@@ -55,19 +84,59 @@ def install(config, interval=DEFAULT_INTERVAL, home=None):
     log_path(home).parent.mkdir(parents=True, exist_ok=True)
     command = program()
     if path.exists():
-        _launchctl("bootout", str(path), check=False)
+        _launchctl("bootout", domain(), str(path), check=False)
     path.write_bytes(render(command, interval, home))
-    try:
-        _launchctl("bootstrap", str(path))
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"launchctl bootstrap failed: {(error.stderr or '').strip() or error.returncode}") from None
+    _launchctl("enable", service(), check=False)
+    _bootstrap(path)
     return path, command
+
+
+def stop(home=None):
+    """Disable and unload the job. A scan in progress is terminated; its window is retried after `start`."""
+    path = _installed(home)
+    _launchctl("disable", service(), check=False)
+    _launchctl("bootout", domain(), str(path), check=False)
+    return path
+
+
+def start(home=None):
+    """Enable and load the job. Returns False when it was already loaded. The first scan runs after one interval."""
+    path = _installed(home)
+    _launchctl("enable", service(), check=False)
+    if _loaded():
+        return False
+    _bootstrap(path)
+    return True
+
+
+def status(home=None):
+    """Plist and launchd state of the job, read without changing anything."""
+    path = plist_path(home)
+    info = {"plist": path, "installed": path.exists(), "interval": None, "loaded": False, "enabled": True,
+            "state": None, "pid": None, "last_exit": None}
+    if path.exists():
+        info["interval"] = plistlib.loads(path.read_bytes()).get("StartInterval")
+    disabled = _launchctl("print-disabled", domain(), check=False).stdout or ""
+    for line in disabled.splitlines():
+        if line.strip().startswith(f'"{LABEL}"'):
+            info["enabled"] = line.split("=>")[-1].strip() in ("enabled", "false")
+    shown = _launchctl("print", service(), check=False)
+    if shown.returncode == 0:
+        info["loaded"] = True
+        keys = {"state": "state", "pid": "pid", "last exit code": "last_exit"}
+        for line in shown.stdout.splitlines():
+            if line.startswith("\t") and not line.startswith("\t\t") and " = " in line:
+                key, value = line.strip().split(" = ", 1)
+                if key in keys:
+                    info[keys[key]] = value
+    return info
 
 
 def remove(home=None):
     path = plist_path(home)
     if not path.exists():
         return None
-    _launchctl("bootout", str(path), check=False)
+    _launchctl("bootout", domain(), str(path), check=False)
+    _launchctl("enable", service(), check=False)
     path.unlink()
     return path

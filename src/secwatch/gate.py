@@ -6,7 +6,10 @@ Three independent layers:
    inventories are read live, so a new server or a new Datadog tool is denied by default.
 2. Permissions. The workspace `.cursor/cli.json` allows only approved Datadog read tools, reads
    inside the workspace and the draft write. Shell, web fetch, every other MCP server, every other
-   Datadog tool and everything under the home directory are denied. Deny rules win over allow rules.
+   Datadog tool, everything under the home directory and the run's own inputs (`.cursor/`,
+   `playbook/`, the previous report) are denied. Deny rules win over allow rules. The agent runs
+   with `--force`, which allows whatever is not denied, so the deny list is the preventive control
+   and the audit is the backstop for everything it cannot enumerate.
 3. Audit. The runner replays the agent's tool-call stream. A successful call outside the gate
    rejects the run. Blocked attempts are returned so operators can look for prompt injection.
 """
@@ -31,11 +34,22 @@ READ_TOOLS = frozenset({
     "search_datadog_monitors", "search_datadog_incidents", "get_datadog_incident", "get_datadog_metric",
     "search_datadog_metrics", "get_datadog_metric_context", "search_datadog_entities", "get_change_stories",
     "list_datadog_skills", "load_datadog_skill",
+    # `security` toolset (served only when the MCP URL ends in `?toolsets=core,security`). Triage,
+    # rule, suppression and denylist writes in that toolset stay denied.
+    "get_datadog_security_signals_schema", "search_datadog_security_signals", "analyze_datadog_security_signals",
+    "get_datadog_security_signal", "get_datadog_security_ioc_schema", "search_datadog_security_ioc_indicators",
+    "get_datadog_security_ioc_indicator", "get_datadog_security_findings_schema",
+    "analyze_datadog_security_findings", "search_datadog_security_findings",
+    "get_datadog_security_detection_rules", "get_datadog_security_suppressions",
 })
 REQUIRED_TOOLS = frozenset({"analyze_datadog_logs", "search_datadog_logs"})
 DISCOVERY_KINDS = {"getMcpToolsToolCall", "updateTodosToolCall", "readTodosToolCall"}
 READ_KINDS = {"readToolCall", "grepToolCall", "globToolCall", "lsToolCall"}
 WRITE_KINDS = {"editToolCall", "writeToolCall"}
+# Run inputs the agent must never rewrite. `.cursor/` holds the permissions themselves, and Cursor
+# would also load rules, hooks and MCP servers from it on the next run.
+PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, ".cursorrules", "AGENTS.md")
+SEARCH_ARGS = ("pattern", "regex", "query")  # Search text, not a location. It may start with "/".
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -85,6 +99,7 @@ def permissions(servers, tools, home):
     allow = ["Read(**)", f"Write({DRAFT})", *(f"Mcp({DATADOG}:{tool})" for tool in sorted(READ_TOOLS & tools))]
     deny = [
         "Shell(*)", "WebFetch(*)", f"Read({home}/**)", f"Write({home}/**)", "Mcp(plugin-*:*)",
+        *(f"Write({path})" for path in PROTECTED),
         *(f"Mcp({server}:*)" for server in sorted(servers - {DATADOG})),
         *(f"Mcp({DATADOG}:{tool})" for tool in sorted(tools - READ_TOOLS)),
     ]
@@ -92,16 +107,19 @@ def permissions(servers, tools, home):
 
 
 def stage(workspace, playbook, previous, rules):
-    """Reset the workspace to exactly the inputs this run needs. `.cursor/` keeps Cursor's own state."""
+    """Reset the workspace to exactly the inputs this run needs.
+
+    `.cursor/` is rebuilt too. Cursor keeps the MCP login and workspace trust under the home directory
+    (`~/.cursor/projects/`), so nothing an earlier run left here (rules, hooks, an MCP server
+    definition) can carry over into this one.
+    """
     prepare_workspace(workspace)
     for entry in workspace.iterdir():
-        if entry.name == ".cursor":
-            continue
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
         else:
             entry.unlink()
-    (workspace / ".cursor").mkdir(exist_ok=True)
+    (workspace / ".cursor").mkdir()
     (workspace / ".cursor" / "cli.json").write_text(json.dumps({"permissions": rules}, indent=2) + "\n")
     (workspace / "playbook").mkdir()
     for name, source in playbook.items():
@@ -111,24 +129,37 @@ def stage(workspace, playbook, previous, rules):
 
 
 def invoke(config, prompt):
-    return run([str(config.agent), "-p", "--force", "--trust", "--sandbox", "enabled",
+    model = ["--model", config.model] if config.model else []
+    return run([str(config.agent), "-p", "--force", "--trust", "--sandbox", "enabled", *model,
                 "--workspace", str(config.workspace), "--output-format", "stream-json", prompt],
                config.workspace, config.agent_timeout)
 
 
 def _inside(path, root):
-    resolved = os.path.realpath(path)
+    """True when `path`, taken relative to the workspace as the agent's tools do, stays inside it."""
+    resolved = os.path.realpath(os.path.join(root, os.path.expanduser(path)))
     return resolved == root or resolved.startswith(root + os.sep)
 
 
-def _paths(value):
-    if isinstance(value, str):
-        return [value] if value.startswith("/") else []
+def _paths(value, key=""):
+    """Every location a read-type call names, whatever the argument is called.
+
+    Search text is skipped, because a grep for `/wp-login` is not a read of `/wp-login`. A glob counts
+    up to its first wildcard. Any other string counts when its argument name or its shape (absolute,
+    home-relative, or holding a `..` step) says it is a path, so `../../etc/hosts` is checked too.
+    """
     if isinstance(value, dict):
-        return [path for item in value.values() for path in _paths(item)]
+        return [path for name, item in value.items() for path in _paths(item, str(name).lower())]
     if isinstance(value, list):
-        return [path for item in value for path in _paths(item)]
-    return []
+        return [path for item in value for path in _paths(item, key)]
+    if not isinstance(value, str):
+        return []
+    if "glob" in key:
+        return [re.split(r"[*?\[{]", value, maxsplit=1)[0]]
+    if any(word in key for word in SEARCH_ARGS):
+        return []
+    named = any(word in key for word in ("path", "dir", "file", "folder"))
+    return [value] if named or value.startswith(("/", "~")) or ".." in value.split("/") else []
 
 
 def _permitted(kind, args, root):
@@ -140,7 +171,7 @@ def _permitted(kind, args, root):
         return all(_inside(path, root) for path in _paths(args))
     if kind in WRITE_KINDS:
         path = args.get("path")
-        return isinstance(path, str) and os.path.realpath(path) == os.path.join(root, DRAFT)
+        return isinstance(path, str) and os.path.realpath(os.path.join(root, path)) == os.path.join(root, DRAFT)
     return False  # Unknown tool kinds fail closed.
 
 
@@ -151,9 +182,12 @@ def _name(kind, args):
 
 
 def audit(stream, workspace):
-    """Return (completed tool calls, blocked attempts). Raise if any call outside the gate succeeded."""
+    """Return (completed tool calls, successful Datadog reads, blocked attempts).
+
+    Raise if any call outside the gate succeeded.
+    """
     root = os.path.realpath(workspace)
-    calls, blocked, violations = 0, set(), set()
+    calls, reads, blocked, violations = 0, 0, set(), set()
     for line in stream.splitlines():
         try:
             event = json.loads(line)
@@ -171,11 +205,12 @@ def audit(stream, workspace):
         result = body.get("result") if isinstance(body.get("result"), dict) else {}
         calls += 1
         if _permitted(kinds[0], args, root):
+            reads += kinds[0] == "mcpToolCall" and "success" in result
             continue
         (violations if "success" in result else blocked).add(_name(kinds[0], args))
     if violations:
         raise GateError("Agent used tools outside the Datadog read gate: " + ", ".join(sorted(violations)))
-    return calls, sorted(blocked)
+    return calls, reads, sorted(blocked)
 
 
 def read_draft(workspace, limit=1024 * 1024):

@@ -1,4 +1,4 @@
-"""launchd schedule: plist content, interval limits, reinstall and removal. launchctl is mocked."""
+"""launchd schedule: plist content, interval limits, reinstall, stop/start, status and removal. launchctl is mocked."""
 
 import plistlib
 import subprocess
@@ -36,12 +36,12 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(job["StartInterval"], 3600)
         self.assertFalse(job["RunAtLoad"])
         self.assertEqual(job["StandardOutPath"], str(self.home / "Library" / "Logs" / "secwatch.log"))
-        self.assertEqual(self.verbs(), ["bootstrap"])
+        self.assertEqual(self.verbs(), ["enable", "bootstrap"])
 
     def test_reinstall_unloads_the_old_job_first(self):
         schedule.install(self.config, 3600, home=self.home)
         schedule.install(self.config, 7200, home=self.home)
-        self.assertEqual(self.verbs(), ["bootstrap", "bootout", "bootstrap"])
+        self.assertEqual(self.verbs(), ["enable", "bootstrap", "bootout", "enable", "bootstrap"])
         self.assertEqual(plistlib.loads(schedule.plist_path(self.home).read_bytes())["StartInterval"], 7200)
 
     def test_interval_must_exceed_the_agent_timeout_and_the_minimum(self):
@@ -56,7 +56,11 @@ class ScheduleTest(unittest.TestCase):
                 schedule.install(self.config, 3600, home=self.home)
 
     def test_bootstrap_failure_is_reported(self):
-        self.launchctl.side_effect = subprocess.CalledProcessError(5, "launchctl", stderr="Input/output error")
+        def run(argv, **_):
+            if argv[1] == "bootstrap":
+                raise subprocess.CalledProcessError(5, "launchctl", stderr="Input/output error")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self.launchctl.side_effect = run
         with self.assertRaisesRegex(RuntimeError, "Input/output error"):
             schedule.install(self.config, 3600, home=self.home)
 
@@ -65,7 +69,49 @@ class ScheduleTest(unittest.TestCase):
         schedule.install(self.config, 3600, home=self.home)
         self.assertEqual(schedule.remove(home=self.home), schedule.plist_path(self.home))
         self.assertFalse(schedule.plist_path(self.home).exists())
-        self.assertEqual(self.verbs()[-1], "bootout")
+        self.assertEqual(self.verbs()[-2:], ["bootout", "enable"])
+
+    def test_stop_disables_then_unloads(self):
+        schedule.install(self.config, 3600, home=self.home)
+        self.launchctl.reset_mock()
+        self.assertEqual(schedule.stop(home=self.home), schedule.plist_path(self.home))
+        self.assertEqual(self.verbs(), ["disable", "bootout"])
+        self.assertTrue(schedule.plist_path(self.home).exists())
+
+    def test_start_enables_and_loads_only_when_not_loaded(self):
+        schedule.install(self.config, 3600, home=self.home)
+        self.launchctl.reset_mock()
+        self.launchctl.side_effect = lambda argv, **_: subprocess.CompletedProcess(
+            argv, 113 if argv[1] == "print" else 0, "", "")
+        self.assertTrue(schedule.start(home=self.home))
+        self.assertEqual(self.verbs(), ["enable", "print", "bootstrap"])
+        self.launchctl.reset_mock()
+        self.launchctl.side_effect = lambda argv, **_: subprocess.CompletedProcess(argv, 0, "", "")
+        self.assertFalse(schedule.start(home=self.home))
+        self.assertEqual(self.verbs(), ["enable", "print"])
+
+    def test_stop_and_start_need_an_installed_job(self):
+        for action in (schedule.stop, schedule.start):
+            with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError, "schedule install"):
+                action(home=self.home)
+        self.launchctl.assert_not_called()
+
+    def test_status_reads_launchd_state(self):
+        schedule.install(self.config, 3600, home=self.home)
+        outputs = {
+            "print-disabled": (0, 'disabled services = {\n\t\t"com.secwatch.scan" => disabled\n}\n'),
+            "print": (0, "gui/501/com.secwatch.scan = {\n\tstate = running\n\tpid = 42\n"
+                         "\tlast exit code = 0\n\tendpoints = {\n\t\tstate = active\n\t}\n}\n"),
+        }
+        self.launchctl.side_effect = lambda argv, **_: subprocess.CompletedProcess(argv, *outputs[argv[1]], "")
+        info = schedule.status(home=self.home)
+        self.assertEqual((info["installed"], info["interval"], info["loaded"], info["enabled"]), (True, 3600, True, False))
+        self.assertEqual((info["state"], info["pid"], info["last_exit"]), ("running", "42", "0"))
+
+    def test_status_when_not_installed_or_loaded(self):
+        self.launchctl.side_effect = lambda argv, **_: subprocess.CompletedProcess(argv, 113, "", "")
+        info = schedule.status(home=self.home)
+        self.assertEqual((info["installed"], info["loaded"], info["enabled"], info["state"]), (False, False, True, None))
 
 
 if __name__ == "__main__":

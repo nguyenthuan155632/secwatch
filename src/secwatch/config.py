@@ -16,7 +16,10 @@ DEFAULT_AGENT = Path.home() / ".local" / "bin" / "agent"
 DEFAULT_WORKSPACE = Path("/Users/Shared/secwatch/workspace")
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "secwatch"
 DEFAULT_TIMEOUT_MINUTES = 40  # Below the hourly schedule, so a stuck agent never blocks the next tick.
-KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir"}
+DEFAULT_SETTLE_MINUTES = 5  # Datadog indexes most logs within a few minutes of the event.
+DEFAULT_EXPERIMENT_HOURS = 24  # One adaptive experiment a day. Each one lengthens that scan.
+KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
+        "experiment_interval_hours"}
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,9 @@ class Config:
     agent_timeout: int
     slack_channel: str
     config_dir: Path
+    model: str = ""  # Empty means the Cursor account default.
+    settle: int = 0  # Seconds a window end stays behind the clock, so late-indexed events are not skipped.
+    experiment_hours: int = 0  # Minimum hours between adaptive experiments. 0 allows one in every scan.
 
     @property
     def playbook_overrides(self):
@@ -65,6 +71,15 @@ def load(config_dir=CONFIG_DIR, home=None):
     timeout = data.get("agent_timeout_minutes", DEFAULT_TIMEOUT_MINUTES)
     if not isinstance(timeout, int) or not 5 <= timeout <= 59:
         raise ValueError("agent_timeout_minutes must be an integer between 5 and 59")
+    model = data.get("model", "")
+    if not isinstance(model, str) or model.startswith("-"):
+        raise ValueError("model must be a Cursor model name, as listed by `agent --list-models`")
+    settle = data.get("settle_minutes", DEFAULT_SETTLE_MINUTES)
+    if not isinstance(settle, int) or isinstance(settle, bool) or not 0 <= settle <= 30:
+        raise ValueError("settle_minutes must be an integer between 0 and 30")
+    experiment_hours = data.get("experiment_interval_hours", DEFAULT_EXPERIMENT_HOURS)
+    if not isinstance(experiment_hours, int) or isinstance(experiment_hours, bool) or not 0 <= experiment_hours <= 168:
+        raise ValueError("experiment_interval_hours must be an integer between 0 and 168")
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
     if workspace.resolve() == home or home in workspace.resolve().parents:
@@ -79,4 +94,7 @@ def load(config_dir=CONFIG_DIR, home=None):
         agent_timeout=timeout * 60,
         slack_channel=channel,
         config_dir=config_dir,
+        model=model,
+        settle=settle * 60,
+        experiment_hours=experiment_hours,
     )
