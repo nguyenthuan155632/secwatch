@@ -29,12 +29,16 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(loaded.reports, config.DEFAULT_STATE_DIR / "reports")
         self.assertEqual(loaded.playbook_overrides, self.root / "playbook")
         self.assertEqual((loaded.model, loaded.settle, loaded.experiment_hours), ("", 5 * 60, 24))
+        self.assertEqual((loaded.agent_kind, loaded.claude, loaded.claude_model),
+                         ("cursor", config.DEFAULT_CLAUDE, ""))
+        self.assertEqual(loaded.datadog_mcp_url, config.DEFAULT_DATADOG_MCP_URL)
+        self.assertEqual(loaded.max_window, 2 * 3600)
 
     def test_model_and_settle_time_are_validated(self):
         self.write(slack_channel="#security", workspace=str(self.root / "ws"), model="some-model", settle_minutes=0)
         loaded = config.load(self.root, home=self.home)
         self.assertEqual((loaded.model, loaded.settle), ("some-model", 0))
-        for bad in ({"model": "--yolo"}, {"model": 5}, {"settle_minutes": 31}, {"settle_minutes": "5"},
+        for bad in ({"model": "--yolo"}, {"model": 5}, {"claude_model": "--x"}, {"max_window_hours": 169}, {"max_window_hours": True}, {"datadog_mcp_url": "http://x"}, {"settle_minutes": 31}, {"settle_minutes": "5"},
                     {"experiment_interval_hours": -1}, {"experiment_interval_hours": 169}):
             self.write(slack_channel="#security", workspace=str(self.root / "ws"), **bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):

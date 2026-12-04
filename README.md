@@ -1,6 +1,6 @@
 # secwatch
 
-Scheduled production security scan for any service observed in Datadog. Every hour a Cursor Agent reviews one event-time window of production telemetry through **a single gate, the Datadog MCP read tools**. It writes a Markdown report and the runner posts a short Slack summary.
+Scheduled production security scan for any service observed in Datadog. Every hour an agent CLI (Cursor Agent by default, or Claude CLI with `--agent claude`) reviews one event-time window of production telemetry through **a single gate, the Datadog MCP read tools**. It writes a Markdown report and the runner posts a short Slack summary.
 
 - Reports go to `~/.local/state/secwatch/reports/`. The header of the latest report is the coverage checkpoint.
 - Checks cover edge and application traffic, identity and sessions, authorization and privilege, sensitive data and business actions, and cloud and workload activity.
@@ -14,9 +14,9 @@ secwatch/
 ├── pyproject.toml             Package metadata; installs the `secwatch` command
 ├── bin/secwatch               Run from a source checkout without installing
 ├── src/secwatch/
-│   ├── cli.py                 Command dispatch: scan (default) | doctor | login | proposals
+│   ├── cli.py                 Command dispatch: scan (default) | doctor | login | proposals | schedule
 │   ├── config.py              Operator config and secret loading (~/.config/secwatch)
-│   ├── gate.py                The Datadog MCP gate: preflight, permissions, isolated workspace, audit
+│   ├── gate.py                The Datadog MCP gate and its two agent backends: preflight, permissions, audit
 │   ├── scanner.py             One scan: checkpoint -> gate -> validate -> publish -> Slack
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
@@ -48,7 +48,7 @@ On the machine, secwatch keeps everything outside the package:
 | --- | --- |
 | macOS | The schedule uses launchd. |
 | [pipx](https://pipx.pypa.io) (`brew install pipx`) | Installs the `secwatch` command. Any Python 3.9 or later works; pipx picks one for you. |
-| A Cursor account | Cursor Agent CLI runs the investigation. |
+| A Cursor account, or a Claude account | Cursor Agent CLI or Claude CLI runs the investigation. |
 | A Datadog account that can read production logs | The only telemetry source. |
 | A Slack bot token with the `chat:write` scope | The bot must be a member of the target channel. |
 
@@ -84,6 +84,16 @@ On the machine, secwatch keeps everything outside the package:
    ```
 
    To run from a source checkout without installing, use `bin/secwatch` in place of `secwatch` in the commands below. `schedule install` needs the installed command.
+
+### Using Claude CLI instead of Cursor
+
+Add `--agent claude` to `scan`, `doctor`, `login` and `schedule install`. Without it they use Cursor.
+
+1. Install [Claude CLI](https://code.claude.com/docs) and sign in by running `claude` once. secwatch expects it at `~/.local/bin/claude`; set `claude_path` if yours is elsewhere.
+2. Skip the `~/.cursor/mcp.json` step. secwatch passes the Datadog MCP server to Claude itself, from `datadog_mcp_url` in the config.
+3. In Setup below, run `secwatch login --agent claude`, `secwatch doctor --agent claude` and `secwatch schedule install --agent claude`.
+
+Both agents write to the same reports directory, so the checkpoint is shared. A scan with one agent resumes where a scan with the other stopped. Each agent keeps its own Datadog MCP login.
 
 ## Setup
 
@@ -142,6 +152,7 @@ Commands work from any directory.
 | `secwatch schedule start` | Enables and loads a stopped job. The next scan runs after one interval. | To resume after `stop`. |
 | `secwatch schedule status` | Shows the interval, whether launchd has the job loaded and enabled, whether a scan is running, and the last exit code. Changes nothing. | To check the schedule. |
 | `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To uninstall. |
+| `--agent cursor\|claude` | Option for `scan`, `doctor`, `login` and `schedule install`: which agent CLI to use. The default is `cursor`. `schedule install` writes the choice into the job, and `schedule status` shows it. | To run with Claude CLI. |
 | `secwatch --help` | Shows usage. | — |
 
 Exit status is `0` on success. On failure the command prints one line to stderr and exits `1`; a failed scan also posts the reason to Slack.
@@ -199,7 +210,7 @@ Nothing changes automatically. Log content is attacker-influenced, so a person a
 
 4. To disable or roll back a rule, remove it from that file. The next scan uses the updated file.
 
-Keep at most three active rules. Query notes that are not rules, such as field meanings, belong in `~/.config/secwatch/playbook/datadog-queries.md`, which replaces the packaged copy in the same way.
+Keep at most three active rules. The runner does not enforce this limit, so check it when you review a rule change. Query notes that are not rules, such as field meanings, belong in `~/.config/secwatch/playbook/datadog-queries.md`, which replaces the packaged copy in the same way.
 
 Only these two site files can be overridden. `playbook.md` and `run-instructions.md` are the contract between the runner and the agent, so they change only with a new release. Keep `~/.config/secwatch/playbook/` in git (without `slack.token`) so every rule change is reviewed and can be reverted.
 
@@ -211,9 +222,16 @@ Only these two site files can be overridden. `playbook.md` and `run-instructions
 | --- | --- | --- | --- |
 | `slack_channel` | yes | — | For example `#security-alerts`. |
 | `agent_timeout_minutes` | no | `40` | 5–59. Keep it below the schedule interval. |
-| `agent` | no | `~/.local/bin/agent` | Path to Cursor Agent CLI. |
+| `agent` | no | `~/.local/bin/agent` | Path to Cursor Agent CLI. To choose between Cursor and Claude, use the `--agent` option, not this key. |
 | `workspace` | no | `/Users/Shared/secwatch/workspace` | Must be outside `$HOME`. If you change it, run `login` again, because MCP auth is per path. |
 | `state_dir` | no | `~/.local/state/secwatch` | Reports, run lock and first-run marker. Must be outside the workspace. To move it, move the existing `reports/` too, so the next scan resumes from the last checkpoint. |
+| `model` | no | Cursor account default | Cursor only. A name from `agent --list-models`. Pin it for consistent scans. |
+| `claude_path` | no | `~/.local/bin/claude` | Path to Claude CLI, used with `--agent claude`. |
+| `claude_model` | no | Claude CLI default | Claude only. A model alias or full name, as `claude --model` accepts. |
+| `datadog_mcp_url` | no | `https://mcp.datadoghq.com/v1/mcp?toolsets=core,security` | Claude only. The MCP URL for your Datadog site. If you change it, run `login --agent claude` again. |
+| `settle_minutes` | no | `5` | 0–30. Each window ends this long before the clock, so late-indexed events are not skipped. |
+| `max_window_hours` | no | `2` | 0–168. When the checkpoint is older than this, the scan reviews only the most recent hours and skips the rest. The skipped interval is never reviewed; Slack and the report name it. `0` removes the limit. Must be longer than the schedule interval. |
+| `experiment_interval_hours` | no | `24` | 0–168. The agent may run an adaptive experiment only when no report in that many hours recorded one. `0` allows one in every scan. |
 
 Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
 
@@ -221,7 +239,7 @@ To allow another Datadog read tool, add it to `READ_TOOLS` in `src/secwatch/gate
 
 ## Changing the schedule
 
-The default runs a scan every hour. Each run reviews everything since the previous checkpoint, so changing the interval never leaves a gap. A longer interval saves tokens because every run pays a fixed cost (reading the playbook, building the inventory, writing the report), but findings reach Slack later.
+The default runs a scan every hour. Each run reviews everything since the previous checkpoint, up to `max_window_hours` (default 2). Keep the interval shorter than that limit and changing it leaves no gap. A longer interval saves tokens because every run pays a fixed cost (reading the playbook, building the inventory, writing the report), but findings reach Slack later.
 
 When you change the interval, update these settings together:
 
@@ -240,7 +258,7 @@ Suggested values. For a shorter interval, lower `agent_timeout_minutes` first, b
 | --- | --- | --- | --- |
 | 30 min | `1800` | `20` | `timedelta(minutes=30)` |
 | 1 hour (default) | `3600` | `40` | `timedelta(hours=1)` |
-| 2 hours | `7200` | `59`, the maximum. Watch the log for timeouts. | `timedelta(hours=2)` |
+| 2 hours | `7200`, with `max_window_hours` raised to at least 3 | `59`, the maximum. Watch the log for timeouts. | `timedelta(hours=2)` |
 
 The timeout cap of 59 minutes is enforced in `src/secwatch/config.py`. For intervals longer than about 1.5 hours, raise that cap too, and expect long windows to take more agent time.
 
@@ -250,4 +268,4 @@ The timeout cap of 59 minutes is enforced in `src/secwatch/config.py`. For inter
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -t . -v
 ```
 
-The tests use a fake Cursor Agent and a mocked Slack, so they make no network calls. [acceptance-matrix](docs/acceptance-matrix.md) maps each scenario to its test.
+The tests use a fake Cursor Agent, a fake Claude CLI and a mocked Slack, so they make no network calls. [acceptance-matrix](docs/acceptance-matrix.md) maps each scenario to its test.

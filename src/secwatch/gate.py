@@ -1,4 +1,10 @@
-"""The single gate to production telemetry: Cursor Agent restricted to Datadog MCP read tools.
+"""The single gate to production telemetry: an agent CLI restricted to Datadog MCP read tools.
+
+Two agent backends share the gate: Cursor Agent (`Cursor`) and Claude CLI (`Claude`). Each one
+knows how to check Datadog MCP, how to start its CLI with the permissions below, and how to turn
+its tool-call stream into the common form that `audit` checks. The layers below describe Cursor.
+Claude gets the same result from an allowlist: only five file tools exist, only the `datadog`
+server is loaded, and anything not explicitly allowed is denied.
 
 Three independent layers:
 
@@ -50,6 +56,10 @@ WRITE_KINDS = {"editToolCall", "writeToolCall"}
 # would also load rules, hooks and MCP servers from it on the next run.
 PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, ".cursorrules", "AGENTS.md")
 SEARCH_ARGS = ("pattern", "regex", "query")  # Search text, not a location. It may start with "/".
+# Claude CLI: the only built-in tools that exist in the session, and its name for each audit kind.
+CLAUDE_TOOLS = {"Read": "readToolCall", "Grep": "grepToolCall", "Glob": "globToolCall", "Write": "writeToolCall",
+                "Edit": "editToolCall"}  # Edit lets the agent correct its own draft. The allowlist limits it to the draft.
+PROBE = "Reply with the single word ok. Call no tools."
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -66,9 +76,9 @@ def run(command, cwd, timeout):
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
-            raise GateError(f"Cursor Agent exceeded {timeout}s and was stopped") from None
+            raise GateError(f"The agent exceeded {timeout}s and was stopped") from None
     if process.returncode:
-        raise GateError(f"Cursor Agent `{' '.join(command[1:3])}` exited with status {process.returncode}")
+        raise GateError(f"Agent command `{' '.join(command[1:3])}` exited with status {process.returncode}")
     return ANSI.sub("", output)
 
 
@@ -77,22 +87,6 @@ def prepare_workspace(workspace):
         raise GateError(f"{workspace} must not be a symlink")
     workspace.mkdir(parents=True, exist_ok=True)
     os.chmod(workspace, 0o700)
-
-
-def preflight(config):
-    """Return (MCP server names, Datadog tool names). Fail before any scan if Datadog is not ready."""
-    prepare_workspace(config.workspace)
-    listing = run([str(config.agent), "mcp", "list"], config.workspace, 120)
-    servers = dict(re.findall(r"^([\w.-]+): (.+?)\s*$", listing, re.M))
-    if servers.get(DATADOG) != "ready":
-        raise GateError(f"Datadog MCP status is `{servers.get(DATADOG, 'not configured')}` for the secwatch workspace. "
-                        "Run `secwatch login`.")
-    tools = set(re.findall(r"^- ([\w-]+) \(", run([str(config.agent), "mcp", "list-tools", DATADOG],
-                                                  config.workspace, 120), re.M))
-    missing = REQUIRED_TOOLS - tools
-    if missing:
-        raise GateError(f"Datadog MCP no longer exposes {', '.join(sorted(missing))}")
-    return set(servers), tools
 
 
 def permissions(servers, tools, home):
@@ -106,12 +100,12 @@ def permissions(servers, tools, home):
     return {"allow": allow, "deny": deny}
 
 
-def stage(workspace, playbook, previous, rules):
+def stage(workspace, playbook, previous, files):
     """Reset the workspace to exactly the inputs this run needs.
 
-    `.cursor/` is rebuilt too. Cursor keeps the MCP login and workspace trust under the home directory
-    (`~/.cursor/projects/`), so nothing an earlier run left here (rules, hooks, an MCP server
-    definition) can carry over into this one.
+    `files` are the agent's own generated inputs, such as Cursor's `.cursor/cli.json`. Everything
+    is rebuilt, `.cursor/` included. The agent CLIs keep the MCP login under the home directory, so
+    nothing an earlier run left here (rules, hooks, an MCP server definition) can carry over.
     """
     prepare_workspace(workspace)
     for entry in workspace.iterdir():
@@ -119,8 +113,9 @@ def stage(workspace, playbook, previous, rules):
             shutil.rmtree(entry)
         else:
             entry.unlink()
-    (workspace / ".cursor").mkdir()
-    (workspace / ".cursor" / "cli.json").write_text(json.dumps({"permissions": rules}, indent=2) + "\n")
+    for name, text in files.items():
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text(text)
     (workspace / "playbook").mkdir()
     for name, source in playbook.items():
         shutil.copyfile(source, workspace / "playbook" / name)
@@ -128,11 +123,200 @@ def stage(workspace, playbook, previous, rules):
         shutil.copyfile(previous, workspace / PREVIOUS)
 
 
-def invoke(config, prompt):
-    model = ["--model", config.model] if config.model else []
-    return run([str(config.agent), "-p", "--force", "--trust", "--sandbox", "enabled", *model,
-                "--workspace", str(config.workspace), "--output-format", "stream-json", prompt],
-               config.workspace, config.agent_timeout)
+def _events(stream):
+    for line in stream.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+class Cursor:
+    """Cursor Agent CLI. Permissions come from the generated `.cursor/cli.json`."""
+
+    kind = "cursor"
+    label = "Cursor Agent"
+
+    @staticmethod
+    def binary(config):
+        return config.agent
+
+    @staticmethod
+    def preflight(config):
+        """Return (MCP server names, Datadog tool names). Fail before any scan if Datadog is not ready."""
+        prepare_workspace(config.workspace)
+        listing = run([str(config.agent), "mcp", "list"], config.workspace, 120)
+        servers = dict(re.findall(r"^([\w.-]+): (.+?)\s*$", listing, re.M))
+        if servers.get(DATADOG) != "ready":
+            raise GateError(f"Datadog MCP status is `{servers.get(DATADOG, 'not configured')}` for the secwatch "
+                            "workspace. Run `secwatch login`.")
+        tools = set(re.findall(r"^- ([\w-]+) \(", run([str(config.agent), "mcp", "list-tools", DATADOG],
+                                                      config.workspace, 120), re.M))
+        _require(tools)
+        return set(servers), tools
+
+    @staticmethod
+    def files(servers, tools, home):
+        return {".cursor/cli.json": json.dumps({"permissions": permissions(servers, tools, home)}, indent=2) + "\n"}
+
+    @staticmethod
+    def summary(servers, tools, home):
+        rules = permissions(servers, tools, home)
+        return [f"other MCP servers denied: {', '.join(sorted(servers - {DATADOG})) or 'none'}",
+                f"permission rules: {len(rules['allow'])} allow, {len(rules['deny'])} deny"]
+
+    @staticmethod
+    def command(config, prompt, tools):
+        model = ["--model", config.model] if config.model else []
+        return [str(config.agent), "-p", "--force", "--trust", "--sandbox", "enabled", *model,
+                "--workspace", str(config.workspace), "--output-format", "stream-json", prompt]
+
+    @staticmethod
+    def calls(stream):
+        """Yield (kind, args, succeeded) per completed tool call. A kind of None is an unreadable call."""
+        for event in _events(stream):
+            if (event.get("type"), event.get("subtype")) != ("tool_call", "completed"):
+                continue
+            call = event.get("tool_call")
+            kinds = [key for key in call if key.endswith("ToolCall")] if isinstance(call, dict) else []
+            if len(kinds) != 1:
+                yield None, {}, True
+                continue
+            body = call[kinds[0]] if isinstance(call[kinds[0]], dict) else {}
+            args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            result = body.get("result") if isinstance(body.get("result"), dict) else {}
+            yield kinds[0], args, "success" in result
+
+    @staticmethod
+    def login(config):
+        os.execv(str(config.agent), [str(config.agent), "mcp", "login", DATADOG])
+
+
+class Claude:
+    """Claude CLI. Permissions are an allowlist passed on the command line.
+
+    `--restricted` removes shell and web tools, confines file tools to the workspace and ignores the
+    account's settings files. `--strict-mcp-config` loads the `datadog` server and no other. In
+    `dontAsk` mode every call that is not on the allowlist is denied.
+    """
+
+    kind = "claude"
+    label = "Claude CLI"
+
+    @staticmethod
+    def binary(config):
+        return config.claude
+
+    @staticmethod
+    def _base(config):
+        servers = {"mcpServers": {DATADOG: {"type": "http", "url": config.datadog_mcp_url}}}
+        model = ["--model", config.claude_model] if config.claude_model else []
+        return [str(config.claude), "-p", "--output-format", "stream-json", "--verbose", "--restricted",
+                "--strict-mcp-config", "--mcp-config", json.dumps(servers), "--tools", ",".join(CLAUDE_TOOLS),
+                "--permission-mode", "dontAsk", "--permission-prompts", "none", "--setting-sources", "",
+                "--no-session-persistence", *model]
+
+    @staticmethod
+    def _allowed(tools):
+        return ["Read", "Grep", "Glob", f"Edit({DRAFT})", *(f"mcp__{DATADOG}__{tool}" for tool in sorted(READ_TOOLS & tools))]
+
+    @staticmethod
+    def _session(stream):
+        """The session's (MCP server statuses, tool names) from its first event. Fail closed without one."""
+        start = next((event for event in _events(stream)
+                      if (event.get("type"), event.get("subtype")) == ("system", "init")), None)
+        servers, tools = (start or {}).get("mcp_servers"), (start or {}).get("tools")
+        if not isinstance(servers, list) or not isinstance(tools, list):
+            raise GateError("Claude CLI output is not in the expected stream format")
+        statuses = {str(server.get("name")): server.get("status") for server in servers if isinstance(server, dict)}
+        outside = sorted({str(tool) for tool in tools if not str(tool).startswith(f"mcp__{DATADOG}__")} - set(CLAUDE_TOOLS))
+        if set(statuses) - {DATADOG} or outside:
+            raise GateError("Claude CLI started with tools outside the Datadog read gate: "
+                            + ", ".join(sorted(set(statuses) - {DATADOG}) + outside))
+        return statuses, {str(tool).split("__", 2)[2] for tool in tools if str(tool).startswith(f"mcp__{DATADOG}__")}
+
+    @classmethod
+    def preflight(cls, config):
+        """One short session without tool calls: its first event lists the servers and tools in effect."""
+        prepare_workspace(config.workspace)
+        statuses, tools = cls._session(run([*cls._base(config), "--", PROBE], config.workspace, 120))
+        if statuses.get(DATADOG) != "connected":
+            raise GateError(f"Datadog MCP status is `{statuses.get(DATADOG, 'not configured')}` for Claude CLI. "
+                            "Run `secwatch login --agent claude`.")
+        _require(tools)
+        return {DATADOG}, tools
+
+    @staticmethod
+    def files(servers, tools, home):
+        return {}
+
+    @classmethod
+    def summary(cls, servers, tools, home):
+        return ["other MCP servers: not loaded (strict MCP config)",
+                f"permission rules: {len(cls._allowed(tools))} allow, everything else denied (dontAsk mode)"]
+
+    @classmethod
+    def command(cls, config, prompt, tools):
+        return [*cls._base(config), "--allowedTools", *cls._allowed(tools), "--", prompt]
+
+    @classmethod
+    def calls(cls, stream):
+        """Yield (kind, args, succeeded) per finished tool call, in the form `audit` checks."""
+        cls._session(stream)
+        uses, finished = {}, False
+        for event in _events(stream):
+            finished = finished or event.get("type") == "result"
+            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            blocks = message.get("content") if isinstance(message.get("content"), list) else []
+            for block in (block for block in blocks if isinstance(block, dict)):
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    uses[block.get("id")] = (block.get("name"), block.get("input"))
+                elif event.get("type") == "user" and block.get("type") == "tool_result":
+                    name, args = uses.pop(block.get("tool_use_id"), (None, None))
+                    yield (*cls._call(name, args), not block.get("is_error"))
+        if not finished:
+            raise GateError("Claude CLI output ended without a result")
+
+    @staticmethod
+    def _call(name, args):
+        if not isinstance(name, str) or not name or not isinstance(args, dict):
+            return None, {}
+        if name.startswith("mcp__") and name.count("__") >= 2:
+            _, server, tool = name.split("__", 2)
+            return "mcpToolCall", {"serverIdentifier": server, "toolName": tool}
+        if name == "Glob":  # Its pattern is a location, unlike a Grep pattern.
+            return "globToolCall", {"globPattern": args.get("pattern"), "path": args.get("path")}
+        if name in ("Write", "Edit"):
+            return CLAUDE_TOOLS[name], {"path": args.get("file_path")}
+        return CLAUDE_TOOLS.get(name, name[0].lower() + name[1:] + "ToolCall"), args
+
+    @staticmethod
+    def login(config):
+        """Register the server for the workspace, then open the browser login. The login is kept per server URL."""
+        claude = str(config.claude)
+        subprocess.run([claude, "mcp", "remove", DATADOG, "-s", "local"], capture_output=True, check=False)
+        subprocess.run([claude, "mcp", "add", "--transport", "http", "-s", "local", DATADOG, config.datadog_mcp_url],
+                       check=True, stdout=subprocess.DEVNULL)
+        os.execv(claude, [claude, "mcp", "login", DATADOG])
+
+
+AGENTS = {agent.kind: agent for agent in (Cursor, Claude)}
+
+
+def backend(config):
+    return AGENTS[config.agent_kind]
+
+
+def _require(tools):
+    missing = REQUIRED_TOOLS - tools
+    if missing:
+        raise GateError(f"Datadog MCP no longer exposes {', '.join(sorted(missing))}")
+
+
+def invoke(config, prompt, tools=frozenset()):
+    return run(backend(config).command(config, prompt, tools), config.workspace, config.agent_timeout)
 
 
 def _inside(path, root):
@@ -181,33 +365,22 @@ def _name(kind, args):
     return kind.removesuffix("ToolCall") or "unknown"
 
 
-def audit(stream, workspace):
+def audit(stream, workspace, agent=Cursor):
     """Return (completed tool calls, successful Datadog reads, blocked attempts).
 
     Raise if any call outside the gate succeeded.
     """
     root = os.path.realpath(workspace)
     calls, reads, blocked, violations = 0, 0, set(), set()
-    for line in stream.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or (event.get("type"), event.get("subtype")) != ("tool_call", "completed"):
-            continue
-        call = event.get("tool_call")
-        kinds = [key for key in call if key.endswith("ToolCall")] if isinstance(call, dict) else []
-        if len(kinds) != 1:
+    for kind, args, succeeded in agent.calls(stream):
+        if kind is None:
             violations.add("unrecognized tool call")
             continue
-        body = call[kinds[0]] if isinstance(call[kinds[0]], dict) else {}
-        args = body.get("args") if isinstance(body.get("args"), dict) else {}
-        result = body.get("result") if isinstance(body.get("result"), dict) else {}
         calls += 1
-        if _permitted(kinds[0], args, root):
-            reads += kinds[0] == "mcpToolCall" and "success" in result
+        if _permitted(kind, args, root):
+            reads += kind == "mcpToolCall" and succeeded
             continue
-        (violations if "success" in result else blocked).add(_name(kinds[0], args))
+        (violations if succeeded else blocked).add(_name(kind, args))
     if violations:
         raise GateError("Agent used tools outside the Datadog read gate: " + ", ".join(sorted(violations)))
     return calls, reads, sorted(blocked)

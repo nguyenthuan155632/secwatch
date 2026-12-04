@@ -53,6 +53,13 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 43 | Late-indexed events | R | The window end trails the clock by `settle_minutes`. | `DeliveryTest.test_window_end_trails_the_clock_by_the_settle_time` |
 | 44 | Reports on disk | R | Directory 0700, files 0600. | `IsolationTest.test_reports_are_private_to_the_scheduler_account` |
 | 45 | IPv6 attack source | R | Replaced in Slack. Clock times are kept. | `test_report.AddressTest` |
+| 46 | Scan with Claude CLI | R | The command is an allowlist with only the `datadog` server. The report is published, and the next Cursor scan resumes from its checkpoint. | `test_gate.ClaudeTest.test_command_is_an_allowlist_with_only_the_datadog_server`, `test_scanner.ClaudeAgentTest.test_scan_with_claude_publishes_and_shares_the_checkpoint_with_cursor` |
+| 47 | Claude call outside the gate succeeds | R | Report discarded. | `ClaudeAgentTest.test_claude_call_outside_the_gate_rejects_the_report`, `ClaudeTest.test_successful_call_outside_the_gate_is_a_violation` |
+| 48 | Claude call denied | R | Published with a **Gate** warning. | `ClaudeAgentTest.test_claude_denied_calls_publish_with_a_gate_warning` |
+| 49 | Claude session starts with another server or tool, or the stream is unreadable or unfinished | R | Fails closed. | `ClaudeTest.test_session_with_other_servers_or_tools_fails_closed`, `…test_unreadable_or_unfinished_stream_fails_closed` |
+| 50 | Datadog MCP not authenticated for Claude | R | Stop before the scan. | `ClaudeTest.test_preflight_needs_a_connected_datadog_server`, `ClaudeAgentTest.test_claude_not_authenticated_stops_before_the_scan` |
+| 51 | Schedule install with `--agent claude` | R | The job runs `secwatch scan --agent claude`, and status shows the agent. | `test_schedule.ScheduleTest.test_install_for_claude_records_the_agent` |
+| 52 | Checkpoint older than `max_window_hours` | R | Only the most recent hours are scanned. The skipped interval goes to the agent and to Slack. A schedule interval that is not shorter than the limit is refused. | `CheckpointTest.test_checkpoint_older_than_the_limit_is_skipped_and_reported`, `test_schedule.ScheduleTest.test_interval_must_be_shorter_than_the_window_limit` |
 
 ## Agent judgment (report review)
 

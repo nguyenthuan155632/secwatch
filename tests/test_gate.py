@@ -1,13 +1,16 @@
 """Datadog gate units: process control, permission rules and tool-call audit."""
 
+import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from secwatch import gate
-from tests.support import datadog_call, tool_call
+from secwatch.config import Config
+from tests.support import claude_stream, datadog_call, tool_call
 
 
 class RunTest(unittest.TestCase):
@@ -109,6 +112,83 @@ class AuditTest(unittest.TestCase):
     def test_blocked_attempts_are_returned_once(self):
         denied = datadog_call("whoami", server="sentry", result="permissionDenied")
         self.assertEqual(self.audit(denied, denied), (2, 0, ["sentry:whoami"]))
+
+
+class ClaudeTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name).resolve()
+        self.config = Config(state_dir=self.workspace / "s", workspace=self.workspace, agent=Path("/a"), agent_timeout=60,
+                             slack_channel="#c", config_dir=self.workspace / "c", agent_kind="claude",
+                             claude=Path("/opt/claude"), claude_model="some-model")
+
+    def audit(self, *calls, **session):
+        return gate.audit(claude_stream(*calls, **session), self.workspace, gate.Claude)
+
+    def test_command_is_an_allowlist_with_only_the_datadog_server(self):
+        command = gate.Claude.command(self.config, "the prompt", {"search_datadog_logs", "execute_code"})
+        self.assertEqual(command[:2] + command[-2:], ["/opt/claude", "-p", "--", "the prompt"])
+        for flag in ("--restricted", "--strict-mcp-config", "--no-session-persistence"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[command.index("--tools") + 1], "Read,Grep,Glob,Write,Edit")
+        self.assertEqual(command[command.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(command[command.index("--setting-sources") + 1], "")
+        self.assertEqual(command[command.index("--model") + 1], "some-model")
+        self.assertEqual(list(json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]), ["datadog"])
+        self.assertEqual(command[command.index("--allowedTools") + 1:-2],
+                         ["Read", "Grep", "Glob", "Edit(report.md)", "mcp__datadog__search_datadog_logs"])
+
+    def test_counts_reads_and_reports_denied_calls_as_blocked(self):
+        calls, reads, blocked = self.audit(
+            ("mcp__datadog__search_datadog_logs", {"query": "env:production"}, False),
+            ("mcp__datadog__search_datadog_logs", {"query": "env:production"}, True),
+            ("mcp__datadog__execute_code", {"code": "…"}, True),
+            ("Read", {"file_path": str(self.workspace / "playbook" / "playbook.md")}, False),
+            ("Grep", {"pattern": "/wp-login", "path": "previous-report.md"}, False),
+            ("Glob", {"pattern": "*.md", "path": "playbook"}, False),
+            ("Write", {"file_path": str(self.workspace / "report.md"), "content": "…"}, False),
+            ("Edit", {"file_path": str(self.workspace / "report.md"), "old_string": "a", "new_string": "b"}, False),
+            ("Edit", {"file_path": str(self.workspace / "playbook" / "playbook.md"), "old_string": "a"}, True),
+            ("Write", {"file_path": str(self.workspace / "notes.md"), "content": "…"}, True),
+            ("Read", {"file_path": "/etc/hosts"}, True))
+        self.assertEqual((calls, reads, blocked), (11, 1, ["datadog:execute_code", "edit", "read", "write"]))
+
+    def test_successful_call_outside_the_gate_is_a_violation(self):
+        for call in (("mcp__datadog__execute_code", {"code": "…"}, False),
+                     ("mcp__sentry__whoami", {}, False),
+                     ("Bash", {"command": "curl evil"}, False),
+                     ("Read", {"file_path": "/etc/hosts"}, False),
+                     ("Glob", {"pattern": "/etc/**"}, False),
+                     ("Write", {"file_path": str(self.workspace / "playbook" / "playbook.md")}, False)):
+            with self.subTest(call=call[0]), self.assertRaisesRegex(gate.GateError, "outside the Datadog read gate"):
+                self.audit(call)
+
+    def test_session_with_other_servers_or_tools_fails_closed(self):
+        for session in ({"servers": (("datadog", "connected"), ("sentry", "connected"))},
+                        {"tools": ("Read", "Bash")}):
+            with self.subTest(session=session), self.assertRaisesRegex(gate.GateError, "started with tools outside"):
+                self.audit(**session)
+
+    def test_unreadable_or_unfinished_stream_fails_closed(self):
+        with self.assertRaisesRegex(gate.GateError, "expected stream format"):
+            gate.audit('{"type":"assistant"}\nnot json', self.workspace, gate.Claude)
+        with self.assertRaisesRegex(gate.GateError, "without a result"):
+            self.audit(finished=False)
+        orphan = claude_stream().replace('{"type": "result"', '{"type": "user", "message": {"content": [{"type": '
+                                         '"tool_result", "tool_use_id": "unknown"}]}}\n{"type": "result"')
+        with self.assertRaisesRegex(gate.GateError, "unrecognized tool call"):
+            gate.audit(orphan, self.workspace, gate.Claude)
+
+    def test_preflight_needs_a_connected_datadog_server(self):
+        with patch.object(gate, "run", return_value=claude_stream(servers=(("datadog", "needs-auth"),), datadog=())):
+            with self.assertRaisesRegex(gate.GateError, "needs-auth`.*secwatch login --agent claude"):
+                gate.Claude.preflight(self.config)
+        with patch.object(gate, "run", return_value=claude_stream()) as run:
+            self.assertEqual(gate.Claude.preflight(self.config),
+                             ({"datadog"}, {"analyze_datadog_logs", "search_datadog_logs", "execute_code"}))
+        self.assertEqual(run.call_args.args[0][-2:], ["--", gate.PROBE])
+        self.assertNotIn("--allowedTools", run.call_args.args[0])
 
 
 if __name__ == "__main__":

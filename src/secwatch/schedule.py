@@ -31,11 +31,11 @@ def program():
     return str(Path(found).absolute())
 
 
-def render(command, interval, home=None):
+def render(command, interval, home=None, agent="cursor"):
     log = str(log_path(home))
     return plistlib.dumps({
         "Label": LABEL,
-        "ProgramArguments": [command, "scan"],
+        "ProgramArguments": [command, "scan", *(["--agent", agent] if agent != "cursor" else [])],
         "StartInterval": interval,
         "RunAtLoad": False,
         "StandardOutPath": log,
@@ -74,18 +74,22 @@ def _loaded():
 
 
 def install(config, interval=DEFAULT_INTERVAL, home=None):
+    """Write and load the job. It runs the scan with the agent selected in `config.agent_kind`."""
     if interval < MIN_INTERVAL:
         raise ValueError(f"--interval must be at least {MIN_INTERVAL} seconds")
     if interval <= config.agent_timeout:
         raise ValueError(f"--interval must be longer than agent_timeout_minutes ({config.agent_timeout // 60} min), "
                          "so a stuck agent is stopped before the next tick")
+    if config.max_window and interval >= config.max_window:
+        raise ValueError(f"--interval must be shorter than max_window_hours ({config.max_window // 3600} h), "
+                         "or every scan would skip part of its window")
     path = plist_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     log_path(home).parent.mkdir(parents=True, exist_ok=True)
     command = program()
     if path.exists():
         _launchctl("bootout", domain(), str(path), check=False)
-    path.write_bytes(render(command, interval, home))
+    path.write_bytes(render(command, interval, home, config.agent_kind))
     _launchctl("enable", service(), check=False)
     _bootstrap(path)
     return path, command
@@ -112,10 +116,13 @@ def start(home=None):
 def status(home=None):
     """Plist and launchd state of the job, read without changing anything."""
     path = plist_path(home)
-    info = {"plist": path, "installed": path.exists(), "interval": None, "loaded": False, "enabled": True,
+    info = {"plist": path, "installed": path.exists(), "interval": None, "agent": None, "loaded": False, "enabled": True,
             "state": None, "pid": None, "last_exit": None}
     if path.exists():
-        info["interval"] = plistlib.loads(path.read_bytes()).get("StartInterval")
+        job = plistlib.loads(path.read_bytes())
+        arguments = job.get("ProgramArguments", [])
+        info["interval"] = job.get("StartInterval")
+        info["agent"] = arguments[arguments.index("--agent") + 1] if "--agent" in arguments[:-1] else "cursor"
     disabled = _launchctl("print-disabled", domain(), check=False).stdout or ""
     for line in disabled.splitlines():
         if line.strip().startswith(f'"{LABEL}"'):

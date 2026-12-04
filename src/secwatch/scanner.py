@@ -53,11 +53,12 @@ def experiment_due(config, end):
     return not config.experiment_hours or not any(proposals.experiments(config.reports, since))
 
 
-def instructions(start, end, previous, budget, experiment=True):
+def instructions(start, end, previous, budget, experiment=True, gap=None):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
         f"time_budget_minutes: {budget // 60}\nadaptive_experiment: {'allowed' if experiment else 'skip'}\n"
+        f"unreviewed_gap: {'/'.join(time.strftime(UTC_FORMAT) for time in gap) if gap else 'none'}\n"
     )
 
 
@@ -154,12 +155,20 @@ def investigate(config, end):
         print("Waiting for the clock to pass the previous run")
         return
 
+    gap = None
+    if config.max_window and end - start > timedelta(seconds=config.max_window):
+        # The checkpoint is too old to review in one run. Skip ahead, and say so in Slack and in the report.
+        gap = (start, end - timedelta(seconds=config.max_window))
+        start = gap[1]
+        print(f"Skipped {gap[0].strftime(UTC_FORMAT)}/{gap[1].strftime(UTC_FORMAT)}: older than max_window_hours")
+
     try:
-        servers, tools = gate.preflight(config)
-        gate.stage(config.workspace, playbook_files(config), previous, gate.permissions(servers, tools, Path.home()))
+        agent = gate.backend(config)
+        servers, tools = agent.preflight(config)
+        gate.stage(config.workspace, playbook_files(config), previous, agent.files(servers, tools, Path.home()))
         stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout,
-                                                  experiment_due(config, end)))
-        calls, reads, blocked = gate.audit(stream, config.workspace)
+                                                  experiment_due(config, end), gap), tools)
+        calls, reads, blocked = gate.audit(stream, config.workspace, agent)
         draft = gate.read_draft(config.workspace)
         body, through, status = validate(draft, start, end, runner_secrets(config))
         if through > start and not reads:
@@ -178,6 +187,9 @@ def investigate(config, end):
     if blocked:
         message += (f"\n\n*Gate*\nBlocked {len(blocked)} tool call(s) outside the Datadog read gate "
                     f"({', '.join(blocked)}). Check the reviewed telemetry for prompt-injection content.")
+    if gap:
+        message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
+                    f"{config.max_window // 3600} h old (`max_window_hours`).")
     reply = thread_summary(body)
     try:
         deliver(config, message, reply)
