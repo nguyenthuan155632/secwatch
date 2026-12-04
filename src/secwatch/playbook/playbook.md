@@ -23,7 +23,9 @@ Keep these out of the report: keys, passwords, tokens, cookies, session IDs, aut
 
 ## 3. Inputs and order of work
 
-The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes` and `adaptive_experiment` (`allowed` or `skip`). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
+The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes`, `adaptive_experiment` (`allowed` or `skip`) and `unreviewed_gap` (`none`, or a UTC interval `start/end`). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
+
+When `unreviewed_gap` is an interval, the runner skipped it because the checkpoint was too old to review in one run. The window then starts after the previous report's checkpoint, and that is not a contradiction. Do not query the gap. Name it under Outstanding coverage as never reviewed, and say in Blind spots of the Plain summary that it was skipped.
 
 Work in this order:
 
@@ -47,6 +49,8 @@ Reserve time to write the report. If time runs short, record the exact outstandi
 - Build the inventory by service, source and short time bucket. Before trusting negatives, check low-volume identity, admin, audit, storage and cloud feeds. Investigate unexpected zero or reduced counts. A zero counts as negative evidence only when the source, field, filter, bounds and execution are verified. Zero Security Signals never replaces application and audit checks.
 
 **Security Signals.** Include Signals only when the connector exposes a dedicated Signals reader (`search_datadog_security_signals`, `analyze_datadog_security_signals`). When it does, read the Signals for the window first and use them as leads for the five passes, then check security findings and matched threat-intelligence indicators if those readers are exposed too. A Signal is a lead to verify in the underlying telemetry, and a suppressed or absent Signal proves nothing. Never triage, assign, mute or suppress. Otherwise leave Signals out of the assigned checks, note it in Telemetry health and scope conclusions to the reviewed logs and audit telemetry. A missing reader does not affect scan status.
+
+Signals, security findings and threat-intelligence indicators are optional sources, because not every Datadog account has those products. When one of their readers fails with an authentication, authorization or unsupported-operation error, treat it as not exposed: do not retry it, note it once in Telemetry health, and keep it out of Coverage issue and Outstanding coverage. It never makes a scan `partial` and never holds back the checkpoint.
 
 ## 5. Coverage and checkpoint
 

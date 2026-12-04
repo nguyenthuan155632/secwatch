@@ -36,6 +36,20 @@ class CheckpointTest(ScanTestCase):
             "2026-11-28T12:30:00Z", "2026-11-28T13:30:00Z", "2026-11-28T13:30:00Z",
         ])
 
+    def test_checkpoint_older_than_the_limit_is_skipped_and_reported(self):
+        import dataclasses
+        self.config = dataclasses.replace(self.config, max_window=2 * 3600)
+        self.investigate_at("12:30")
+        self.investigate_at("14:00")  # 1.5 h: inside the limit, nothing skipped.
+        self.assertNotIn("*Skipped*", self.slack_text())
+        self.assertIn("unreviewed_gap: none\n", self.agent.call_args.args[0][-1])
+        self.investigate_at("18:00")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T16:00:00Z", "2026-11-28T18:00:00Z"))
+        self.assertIn("unreviewed_gap: 2026-11-28T14:00:00Z/2026-11-28T16:00:00Z\n", self.agent.call_args.args[0][-1])
+        self.assertIn("*Skipped*\nNot reviewed: 2026-11-28 23:00:00 - 2026-11-29 01:00:00 JST.", self.slack_text())
+        self.investigate_at("18:30")
+        self.assertEqual(self.windows[-1][0], "2026-11-28T18:00:00Z")
+
     def test_agent_failure_preserves_first_window(self):
         self.agent_error = gate.GateError("Cursor Agent `-p --force` exited with status 1")
         with self.assertRaises(gate.GateError):
@@ -247,6 +261,49 @@ class GateEnforcementTest(ScanTestCase):
         self.agent.side_effect = symlink_agent
         with self.assertRaises(OSError):
             self.investigate_at("12:30")
+        self.assertFalse(self.published())
+
+
+class ClaudeAgentTest(ScanTestCase):
+    def setUp(self):
+        super().setUp()
+        import dataclasses
+        from pathlib import Path
+        self.config = dataclasses.replace(self.config, agent_kind="claude", claude=Path("/fake/claude"))
+
+    def test_scan_with_claude_publishes_and_shares_the_checkpoint_with_cursor(self):
+        import dataclasses
+        self.investigate_at("12:30")
+        command = self.agent.call_args.args[0]
+        self.assertEqual(command[0], "/fake/claude")
+        self.assertIn("mcp__datadog__analyze_datadog_logs", command)
+        self.assertNotIn("mcp__datadog__execute_code", command)
+        self.assertFalse((self.config.workspace / ".cursor").exists())
+        self.config = dataclasses.replace(self.config, agent_kind="cursor")
+        self.investigate_at("13:04")
+        self.assertEqual(self.windows[1], ("2026-11-28T12:30:00Z", "2026-11-28T13:04:00Z", "previous-report.md"))
+        self.assertEqual(len(self.published()), 2)
+
+    def test_claude_call_outside_the_gate_rejects_the_report(self):
+        self.extra_calls = [("mcp__datadog__execute_code", {"code": "…"}, False)]
+        with self.assertRaisesRegex(gate.GateError, "datadog:execute_code"):
+            self.investigate_at("12:30")
+        self.assertFalse(self.published())
+
+    def test_claude_denied_calls_publish_with_a_gate_warning(self):
+        self.extra_calls = [("mcp__datadog__execute_code", {"code": "…"}, True),
+                            ("Read", {"file_path": "/etc/hosts"}, True)]
+        self.investigate_at("12:30")
+        self.assertEqual(len(self.published()), 1)
+        self.assertIn("*Gate*\nBlocked 2 tool call(s) outside the Datadog read gate (datadog:execute_code, read)",
+                      self.slack_text())
+
+    def test_claude_not_authenticated_stops_before_the_scan(self):
+        from unittest.mock import patch
+        from tests.support import claude_stream
+        with patch.object(gate, "run", return_value=claude_stream(servers=(("datadog", "needs-auth"),), datadog=())):
+            with self.assertRaisesRegex(gate.GateError, "secwatch login --agent claude"):
+                self.investigate_at("12:30")
         self.assertFalse(self.published())
 
 

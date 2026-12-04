@@ -4,7 +4,7 @@
 
 | Path | Purpose |
 | --- | --- |
-| `~/.config/secwatch/config.json` | `slack_channel` (required). Optional: `agent`, `workspace`, `state_dir`, `agent_timeout_minutes` (5–59, default 40; keep it below the schedule interval), `model` (a name from `agent --list-models`; default is the Cursor account default, so pin it for consistent scans), `settle_minutes` (0–30, default 5; each window ends this long before the clock so late-indexed events are not skipped), `experiment_interval_hours` (0–168, default 24; the agent may run an adaptive experiment only when no report in that many hours recorded one, and 0 allows one in every scan). |
+| `~/.config/secwatch/config.json` | `slack_channel` (required). Optional: `agent`, `workspace`, `state_dir`, `agent_timeout_minutes` (5–59, default 40; keep it below the schedule interval), `claude_path`, `claude_model` and `datadog_mcp_url` (used with `--agent claude`; see the README), `model` (a name from `agent --list-models`; default is the Cursor account default, so pin it for consistent scans), `settle_minutes` (0–30, default 5; each window ends this long before the clock so late-indexed events are not skipped), `max_window_hours` (0–168, default 2; a checkpoint older than this is skipped up to the most recent hours, and the skipped interval is reported but never reviewed; 0 removes the limit), `experiment_interval_hours` (0–168, default 24; the agent may run an adaptive experiment only when no report in that many hours recorded one, and 0 allows one in every scan). |
 | `~/.config/secwatch/playbook/` | Optional site files `datadog-queries.md` and `adaptive-rules.md`. Each replaces the packaged default of the same name. Symlinks are ignored. |
 | `~/.config/secwatch/slack.token` | Slack bot token on one line. Must be mode `0600`, owned by the scheduler user, and not a symlink. |
 | `/Users/Shared/secwatch/workspace/` | Isolated agent workspace. Reset every run, including `.cursor/`. Must be outside `$HOME`. |
@@ -18,6 +18,7 @@
 ```sh
 secwatch schedule install                 # every 3600 s
 secwatch schedule install --interval 7200 # replace the job with a new interval
+secwatch schedule install --agent claude  # replace the job with one that scans with Claude CLI
 secwatch schedule stop                    # pause: disable and unload, keep the plist
 secwatch schedule start                   # resume a stopped job
 secwatch schedule status                  # loaded/enabled, running pid, last exit code
@@ -39,10 +40,12 @@ Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 | *scan complete* | Window fully reviewed. | Read the findings. |
 | *partially reviewed* / *unavailable* | Telemetry gap. The checkpoint stopped at the gap. | Read **Coverage**. The next run retries from the gap. |
 | *scan failed* … `Datadog MCP status is requires_authentication` | The workspace MCP login expired. | `secwatch login`, then `secwatch doctor`. |
+| *scan failed* … `Datadog MCP status is needs-auth for Claude CLI` | The Claude CLI login for Datadog MCP is missing or expired. | `secwatch login --agent claude`, then `secwatch doctor --agent claude`. |
 | *scan failed* … `outside the Datadog read gate: X` | The agent ran a tool outside the gate, so the report was discarded. | Treat it as a security event. Review the window in Datadog for injected instructions. If X is a new harmless Cursor tool kind, add it to `gate.DISCOVERY_KINDS` in a new release. |
 | *scan failed* … `contains an email address` (or similar) | The privacy gate rejected the draft. | No action is needed if it recurs only rarely. If it repeats, tighten the playbook privacy guidance. |
 | *scan failed* … `no Datadog read succeeded` | The draft claimed reviewed coverage, but the audit saw no successful Datadog read. | Treat it as a possible prompt injection or a broken connector. Run `secwatch doctor`. The window is retried. |
 | *scan failed* … `exceeded …s and was stopped` | The agent timed out, and its process group was killed. | Check Datadog latency. The window is retried. |
+| **Skipped**: *Not reviewed: …* | The checkpoint was older than `max_window_hours`, for example after the schedule was stopped or several scans failed. That interval was not reviewed and will not be. | Review that interval in Datadog by hand if it matters. To let scans catch up instead, raise `max_window_hours` or set it to `0`. |
 | **Gate**: *Blocked N tool call(s)* | The agent attempted a blocked tool. The report is still valid. | Check the reviewed telemetry for prompt-injection content. |
 | Main message with no thread reply | The report had no `## Plain summary` section, or the reply failed. The log says `Thread reply skipped` or `Thread summary not delivered`. | Nothing to fix for that scan. If replies are missing repeatedly, check the playbook section 9 table. |
 | No message at all; the log shows `Slack delivery failed (not_in_channel)` or `(invalid_auth)` | The bot is not in the channel, or the token is wrong or revoked. The report is still published, and its summary waits in `undelivered/`. | `/invite` the bot to the channel, or replace `slack.token`. Then run `secwatch doctor`. The next scan posts the waiting summaries, marked as delayed. |
@@ -50,7 +53,8 @@ Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 
 ## Common tasks
 
-- **Check the gate:** `secwatch doctor`.
+- **Check the gate:** `secwatch doctor`, or `secwatch doctor --agent claude`. The Claude check runs one short Claude session, which costs a fraction of a cent.
+- **Switch agents:** run `secwatch schedule install --agent claude` (or without the option for Cursor). The next scan resumes from the same checkpoint. Do not run `claude mcp remove datadog` for the workspace: it also deletes the Datadog login.
 - **Make scans faster:** set `model` to a `-fast` variant of the model you trust (`agent --list-models`), keep the effort level, and compare the gaps between `Published …` lines in the log. Raising `experiment_interval_hours` also shortens scans. The playbook already asks for parallel queries and 60-minute slices in quiet windows.
 - **Approve a query refinement:** run `secwatch proposals`. For a `ready` candidate, read the Method state of the listed reports, then add the rule to `~/.config/secwatch/playbook/adaptive-rules.md`. Keep that directory in git so each change is reviewed and can be reverted.
 - **Read Security Signals:** end the Datadog URL in `~/.cursor/mcp.json` with `?toolsets=core,security`, then run `secwatch doctor`. The count of allowed read tools rises, and the toolset's write tools show up as denied.

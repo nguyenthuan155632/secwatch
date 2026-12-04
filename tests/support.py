@@ -28,6 +28,21 @@ def datadog_call(tool="analyze_datadog_logs", server="datadog", result="success"
     return tool_call("mcpToolCall", {"serverIdentifier": server, "toolName": tool}, result)
 
 
+def claude_stream(*calls, servers=(("datadog", "connected"),), tools=("Read", "Grep", "Glob", "Write"),
+                  datadog=("analyze_datadog_logs", "search_datadog_logs", "execute_code"), finished=True):
+    """A Claude CLI stream-json session. Each call is (tool name, input, error flag)."""
+    lines = [{"type": "system", "subtype": "init", "tools": [*tools, *(f"mcp__datadog__{tool}" for tool in datadog)],
+              "mcp_servers": [{"name": name, "status": status} for name, status in servers]}]
+    for number, (name, args, error) in enumerate(calls):
+        lines.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"toolu_{number}", "name": name, "input": args}]}})
+        lines.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"toolu_{number}", "content": "…", **({"is_error": True} if error else {})}]}})
+    if finished:
+        lines.append({"type": "result", "subtype": "success", "is_error": False, "permission_denials": []})
+    return "\n".join(json.dumps(line) for line in lines)
+
+
 class ScanTestCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -68,6 +83,9 @@ class ScanTestCase(unittest.TestCase):
             return self.mcp_list
         if command[1:] == ["mcp", "list-tools", "datadog"]:
             return DATADOG_TOOLS
+        claude = command[0] == str(self.config.claude)
+        if claude and command[-1] == gate.PROBE:
+            return claude_stream()
         if self.agent_error:
             raise self.agent_error
         inputs = dict(re.findall(r"^(\w+): (.+)$", command[-1], re.M))
@@ -82,6 +100,9 @@ class ScanTestCase(unittest.TestCase):
             f"reviewed_through_utc: {self.through or end}\nscan_status: {status}\n---\n\n{body}"
         )
         draft = str(Path(cwd) / inputs["draft_path"])
+        if claude:
+            return claude_stream(("mcp__datadog__analyze_datadog_logs", {"sql_query": "…"}, False),
+                                 ("Write", {"file_path": draft, "content": "…"}, False), *self.extra_calls)
         return "\n".join([datadog_call(), tool_call("editToolCall", {"path": draft}), *self.extra_calls])
 
     def investigate_at(self, clock):

@@ -2,10 +2,13 @@
 
 secwatch [scan | doctor | login | proposals [--days N]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
+         [--agent cursor|claude]
 """
 
 import argparse
+import dataclasses
 import os
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -16,14 +19,14 @@ from secwatch.report import UTC
 
 
 def doctor(config):
-    servers, tools = gate.preflight(config)
-    rules = gate.permissions(servers, tools, Path.home())
+    agent = gate.backend(config)
+    servers, tools = agent.preflight(config)
     team, user = notify.check(config.slack_token())
+    print(f"agent: {agent.label} ({agent.binary(config)})")
     print(f"workspace: {config.workspace}")
     print(f"datadog: ready, {len(gate.READ_TOOLS & tools)} read tools allowed, "
           f"{len(tools - gate.READ_TOOLS)} other Datadog tools denied")
-    print(f"other MCP servers denied: {', '.join(sorted(servers - {gate.DATADOG})) or 'none'}")
-    print(f"permission rules: {len(rules['allow'])} allow, {len(rules['deny'])} deny")
+    print("\n".join(agent.summary(servers, tools, Path.home())))
     print(f"slack token: valid for bot `{user}` in workspace `{team}` (auth.test, nothing posted)")
     print(f"slack channel: {config.slack_channel} (invite the bot to it, or posts fail with not_in_channel)")
     overrides = [name for name, path in scanner.playbook_files(config).items() if path.parent != scanner.PLAYBOOK]
@@ -34,7 +37,7 @@ def doctor(config):
 def login(config):
     gate.prepare_workspace(config.workspace)
     os.chdir(config.workspace)
-    os.execv(str(config.agent), [str(config.agent), "mcp", "login", gate.DATADOG])
+    gate.backend(config).login(config)
 
 
 def show_proposals(config, days):
@@ -46,7 +49,8 @@ def show_proposals(config, days):
 def manage_schedule(config, action, interval):
     if action == "install":
         path, command = schedule.install(config, interval)
-        print(f"Installed {path}: runs `{command} scan` every {interval} s, logs to {schedule.log_path()}")
+        print(f"Installed {path}: runs `{command} scan` with {gate.backend(config).label} every {interval} s, "
+              f"logs to {schedule.log_path()}")
     elif action == "start":
         started = schedule.start()
         print("Started: the next scan runs after one interval (`secwatch scan` to scan now)" if started
@@ -59,7 +63,7 @@ def manage_schedule(config, action, interval):
         if not info["installed"]:
             print("Not installed (`secwatch schedule install`)")
             return
-        print(f"plist: {info['plist']}, every {info['interval']} s")
+        print(f"plist: {info['plist']}, every {info['interval']} s, agent {info['agent']}")
         print(f"launchd: {'loaded' if info['loaded'] else 'not loaded'}, "
               f"{'enabled' if info['enabled'] else 'disabled (stopped)'}")
         if info["loaded"]:
@@ -85,20 +89,22 @@ def main(argv=None):
     parser.add_argument("--days", type=int, default=14, help="proposals: how many days of reports to read")
     parser.add_argument("--interval", type=int, default=schedule.DEFAULT_INTERVAL,
                         help="schedule install: seconds between scans (default 3600)")
+    parser.add_argument("--agent", choices=sorted(gate.AGENTS), default="cursor",
+                        help="scan, doctor, login, schedule install: which agent CLI to use (default cursor)")
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
     if (args.command == "schedule") != (args.action is not None):
         parser.error("use `schedule install|start|stop|status|remove`; those actions apply only to schedule")
     try:
-        config = settings.load()
+        config = dataclasses.replace(settings.load(), agent_kind=args.agent)
         if args.command == "proposals":
             show_proposals(config, args.days)
         elif args.command == "schedule":
             manage_schedule(config, args.action, args.interval)
         else:
             {"scan": scanner.run, "doctor": doctor, "login": login}[args.command](config)
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
 
 

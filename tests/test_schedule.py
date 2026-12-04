@@ -38,6 +38,16 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(job["StandardOutPath"], str(self.home / "Library" / "Logs" / "secwatch.log"))
         self.assertEqual(self.verbs(), ["enable", "bootstrap"])
 
+    def test_install_for_claude_records_the_agent(self):
+        import dataclasses
+        path, _ = schedule.install(dataclasses.replace(self.config, agent_kind="claude"), 3600, home=self.home)
+        self.assertEqual(plistlib.loads(path.read_bytes())["ProgramArguments"],
+                         ["/opt/bin/secwatch", "scan", "--agent", "claude"])
+        self.launchctl.side_effect = lambda argv, **_: subprocess.CompletedProcess(argv, 113, "", "")
+        self.assertEqual(schedule.status(home=self.home)["agent"], "claude")
+        schedule.install(self.config, 3600, home=self.home)
+        self.assertEqual(schedule.status(home=self.home)["agent"], "cursor")
+
     def test_reinstall_unloads_the_old_job_first(self):
         schedule.install(self.config, 3600, home=self.home)
         schedule.install(self.config, 7200, home=self.home)
@@ -49,6 +59,13 @@ class ScheduleTest(unittest.TestCase):
             with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, message):
                 schedule.install(self.config, interval, home=self.home)
         self.assertFalse(schedule.plist_path(self.home).exists())
+
+    def test_interval_must_be_shorter_than_the_window_limit(self):
+        import dataclasses
+        config = dataclasses.replace(self.config, max_window=2 * 3600)
+        with self.assertRaisesRegex(ValueError, "shorter than max_window_hours"):
+            schedule.install(config, 7200, home=self.home)
+        schedule.install(config, 3600, home=self.home)
 
     def test_missing_command_is_reported(self):
         with patch("secwatch.schedule.shutil.which", return_value=None):

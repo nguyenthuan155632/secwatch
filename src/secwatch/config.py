@@ -13,13 +13,17 @@ from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "secwatch"
 DEFAULT_AGENT = Path.home() / ".local" / "bin" / "agent"
+DEFAULT_CLAUDE = Path.home() / ".local" / "bin" / "claude"
+DEFAULT_DATADOG_MCP_URL = "https://mcp.datadoghq.com/v1/mcp?toolsets=core,security"
 DEFAULT_WORKSPACE = Path("/Users/Shared/secwatch/workspace")
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "secwatch"
 DEFAULT_TIMEOUT_MINUTES = 40  # Below the hourly schedule, so a stuck agent never blocks the next tick.
 DEFAULT_SETTLE_MINUTES = 5  # Datadog indexes most logs within a few minutes of the event.
+DEFAULT_MAX_WINDOW_HOURS = 2  # An older checkpoint is skipped up to this point, so one scan stays affordable.
 DEFAULT_EXPERIMENT_HOURS = 24  # One adaptive experiment a day. Each one lengthens that scan.
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
-        "experiment_interval_hours"}
+        "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
+        "max_window_hours"}
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,11 @@ class Config:
     model: str = ""  # Empty means the Cursor account default.
     settle: int = 0  # Seconds a window end stays behind the clock, so late-indexed events are not skipped.
     experiment_hours: int = 0  # Minimum hours between adaptive experiments. 0 allows one in every scan.
+    agent_kind: str = "cursor"  # Which agent CLI runs the scan. Set per command with `--agent`.
+    claude: Path = DEFAULT_CLAUDE
+    claude_model: str = ""  # Empty means the Claude CLI default.
+    max_window: int = 0  # Longest window in seconds. Older time is skipped and reported. 0 means no limit.
+    datadog_mcp_url: str = DEFAULT_DATADOG_MCP_URL  # Claude CLI only. Cursor reads its own ~/.cursor/mcp.json.
 
     @property
     def playbook_overrides(self):
@@ -74,12 +83,21 @@ def load(config_dir=CONFIG_DIR, home=None):
     model = data.get("model", "")
     if not isinstance(model, str) or model.startswith("-"):
         raise ValueError("model must be a Cursor model name, as listed by `agent --list-models`")
+    claude_model = data.get("claude_model", "")
+    if not isinstance(claude_model, str) or claude_model.startswith("-"):
+        raise ValueError("claude_model must be a Claude model name or alias")
+    url = data.get("datadog_mcp_url", DEFAULT_DATADOG_MCP_URL)
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ValueError("datadog_mcp_url must be an https:// URL")
     settle = data.get("settle_minutes", DEFAULT_SETTLE_MINUTES)
     if not isinstance(settle, int) or isinstance(settle, bool) or not 0 <= settle <= 30:
         raise ValueError("settle_minutes must be an integer between 0 and 30")
     experiment_hours = data.get("experiment_interval_hours", DEFAULT_EXPERIMENT_HOURS)
     if not isinstance(experiment_hours, int) or isinstance(experiment_hours, bool) or not 0 <= experiment_hours <= 168:
         raise ValueError("experiment_interval_hours must be an integer between 0 and 168")
+    max_window = data.get("max_window_hours", DEFAULT_MAX_WINDOW_HOURS)
+    if not isinstance(max_window, int) or isinstance(max_window, bool) or not 0 <= max_window <= 168:
+        raise ValueError("max_window_hours must be an integer between 0 and 168")
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
     if workspace.resolve() == home or home in workspace.resolve().parents:
@@ -97,4 +115,8 @@ def load(config_dir=CONFIG_DIR, home=None):
         model=model,
         settle=settle * 60,
         experiment_hours=experiment_hours,
+        claude=Path(data.get("claude_path", DEFAULT_CLAUDE)).expanduser(),
+        claude_model=claude_model,
+        datadog_mcp_url=url,
+        max_window=max_window * 3600,
     )
