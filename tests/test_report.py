@@ -2,7 +2,8 @@
 
 import unittest
 
-from secwatch.report import parse_utc, privacy_issue, read_header, slack_summary, thread_summary, validate
+from secwatch.report import (finding_headings, parse_utc, privacy_issue, read_header, slack_summary, thread_summary,
+                             validate)
 
 HEADER = ("---\nwindow_start_utc: 2026-11-28T05:41:44Z\nwindow_end_utc: 2026-11-28T06:15:47Z\n"
           "reviewed_through_utc: {through}\nscan_status: {status}\n---\n\n")
@@ -61,6 +62,34 @@ class SlackPreviewTest(unittest.TestCase):
             "*Findings*\nNo new findings. Security signals were 0. The scan covered 1,579,457 events.",
             f"*Report*\n`{REPORT}`",
         ])
+
+    def findings(self, *headings):
+        return ("## Summary\n\n- **core**: a sign-in from a cloud host.\n\n## Findings\n\n"
+                + "".join(f"### {heading}\n\nEvidence.\n\n" for heading in headings) + "## Watchlist\n\nx\n")
+
+    def test_only_low_or_unverified_findings_reach_slack_as_one_count_line(self):
+        body = self.findings("edge-path-scan — recurring, low, verified", "core-cloud-signin — new, medium, unverified",
+                             "logged-secrets — recurring, medium, verified (no new evidence)")
+        message = slack_summary(body, START, END, END, "complete", REPORT)
+        self.assertIn("*Findings*\nNo new verified medium or high finding. 3 lower-priority or unverified items are "
+                      "in the report.", message)
+        self.assertNotIn("cloud host", message)
+
+    def test_a_verified_new_medium_or_any_high_keeps_the_summary_in_slack(self):
+        for heading in ("core-takeover — new, medium, verified", "core-takeover — escalating, medium, verified",
+                        "core-takeover — recurring, high, verified"):
+            with self.subTest(heading=heading):
+                body = self.findings("edge-path-scan — recurring, low, verified", heading)
+                self.assertIn("cloud host", slack_summary(body, START, END, END, "complete", REPORT))
+
+    def test_a_heading_without_a_severity_is_never_silenced(self):
+        self.assertEqual(finding_headings(self.findings("Odd access to the admin API")),
+                         (["Odd access to the admin API"], []))
+        self.assertIn("cloud host", slack_summary(self.findings("Odd access"), START, END, END, "complete", REPORT))
+
+    def test_an_incomplete_scan_always_shows_its_summary(self):
+        body = self.findings("edge-path-scan — recurring, low, verified")
+        self.assertIn("cloud host", slack_summary(body, START, END, START, "partial", REPORT))
 
     def test_slack_puts_highlighted_finding_bullets_before_coverage(self):
         end = parse_utc("2026-11-28T06:35:18Z")

@@ -60,6 +60,7 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 50 | Datadog MCP not authenticated for Claude | R | Stop before the scan. | `ClaudeTest.test_preflight_needs_a_connected_datadog_server`, `ClaudeAgentTest.test_claude_not_authenticated_stops_before_the_scan` |
 | 51 | Schedule install with `--agent claude` | R | The job runs `secwatch scan --agent claude`, and status shows the agent. | `test_schedule.ScheduleTest.test_install_for_claude_records_the_agent` |
 | 52 | Checkpoint older than `max_window_hours` | R | Only the most recent hours are scanned. The skipped interval goes to the agent and to Slack. A schedule interval that is not shorter than the limit is refused. | `CheckpointTest.test_checkpoint_older_than_the_limit_is_skipped_and_reported`, `test_schedule.ScheduleTest.test_interval_must_be_shorter_than_the_window_limit` |
+| 53 | Complete scan with only low or unverified findings | R | Slack shows one line with their count instead of the Summary. A new or escalating verified medium, any high, a heading without a severity, or an incomplete scan keeps the Summary. | `test_report.SlackPreviewTest` |
 
 ## Agent judgment (report review)
 
@@ -81,3 +82,5 @@ Use these scenarios when reviewing reports or changing the playbook. Each one ma
 | A12 | Unresolved medium or high item older than 24 h | P | Kept as `Requires operator review`. |
 | A13 | Missing production tag on a required source | P, D | The filter is kept, and the gap is recorded. Quiet activity is never inferred. |
 | A14 | Proposed refinement hides suspicious traffic | P | Promotion is not proposed. |
+| A15 | Sign-in, card or payment that looks like account misuse | P | Reported as medium or high only after the 7-day lookback on that account or client, a count of the accounts behind the address, and a tested ordinary explanation. Otherwise low and `unverified`. |
+| A16 | Previous report's escalation condition appears to be met | P | The subject is compared by identifier first. A different account does not meet it, and severity is not raised by the condition alone. |

@@ -121,6 +121,23 @@ def section_preview(body, heading):
     return clip(" ".join(lines), PREVIEW_LIMIT)
 
 
+def finding_headings(body):
+    """Classify the `###` headings of `## Findings` as (alerting, quiet).
+
+    Alerting: every high, and a medium that is new or escalating. A heading marked unverified is quiet.
+    A heading that states no severity is alerting, so a report in another format is never silenced.
+    """
+    section = re.search(r"^## Findings[ \t]*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+    alerting, quiet = [], []
+    for heading in re.findall(r"^### (.+)$", section[1] if section else "", re.M):
+        label = re.sub(r"\(.*?\)", "", re.split(r"\s[—–-]\s", heading)[-1])  # a note in brackets is not the status
+        words = set(re.findall(r"[a-z]+", label.lower()))
+        severity = words & {"low", "medium", "high"}
+        loud = (not severity or "high" in words or ("medium" in words and words & {"new", "escalating"}))
+        (alerting if loud and "unverified" not in words else quiet).append(heading)
+    return alerting, quiet
+
+
 def slack_summary(body, start, end, through, status, path):
     """Slack preview. Attack-source IPs stay in the detailed report only."""
     summary = section_preview(body, "Summary")
@@ -138,6 +155,10 @@ def slack_summary(body, start, end, through, status, path):
             sections.append(f"*Coverage*\n{limitation}")
     else:
         title = "Production security scan complete"
+        alerting, quiet = finding_headings(body)
+        if quiet and not alerting:
+            summary = (f"No new verified medium or high finding. {len(quiet)} lower-priority or unverified "
+                       f"item{'s are' if len(quiet) > 1 else ' is'} in the report.")
         sections.append(f"*Findings*\n{summary or 'See the report for findings.'}")
     if through == start:
         sections.append("*Next scan*\nRetries this entire window.")
