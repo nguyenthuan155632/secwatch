@@ -32,7 +32,7 @@ Work in this order:
 1. In the first round, in parallel: confirm Datadog access with a production-scoped count for the window (keep it as part of the inventory), and load the `datadog/logs` and `datadog/ddsql` skills directly by name. Skip skill listing and searching unless a load fails. Whether a Signals reader exists is visible in the tool list, so no skill lookup is needed for it.
 2. Discover current production services and sources.
 3. Complete the five independent core checks in section 6.
-4. Verify credible candidates, and correlate material findings across areas.
+4. Verify credible candidates as section 7 requires, and correlate material findings across areas.
 5. Write the report.
 6. When `adaptive_experiment` is `allowed`, spend any remaining time on at most one adaptive experiment. When it is `skip`, run none and write `none` for the experiment in Method state.
 
@@ -42,7 +42,7 @@ Reserve time to write the report. If time runs short, record the exact outstandi
 
 ## 4. Query discipline
 
-- Constrain every read to `env:production` and the assigned window. Start is inclusive and end is exclusive. For an endpoint whose upper bound is inclusive in milliseconds, use end minus 1 ms. Never drop or broaden the production filter to find a source with a missing tag. Record the visibility gap instead.
+- Constrain every read to `env:production` and the assigned window. The one exception is the verification lookback in section 7. Start is inclusive and end is exclusive. For an endpoint whose upper bound is inclusive in milliseconds, use end minus 1 ms. Never drop or broaden the production filter to find a source with a missing tag. Record the visibility gap instead.
 - Use the connector's own DDSQL and log-search guidance (`list_datadog_skills`, `load_datadog_skill`) to confirm syntax. Use [datadog-queries.md](datadog-queries.md) for known field semantics. Revalidate those notes against current data.
 - Classify errors: transport, timeout, rate limit, authentication, authorization, unsupported operation, invalid query, partial response, source unavailable. Retry a transient failure once. Do not retry authentication, permission or unsupported-operation failures.
 - For each material query, record a reproducible description with tool, source, filter, bounds, fields, grouping and aggregation. Check limits, truncation and sampling. Recover truncated groups with smaller time or service partitions. Unrecovered truncation is incomplete coverage. Samples and top-N lists cannot prove absence.
@@ -90,9 +90,25 @@ Assess these dimensions separately:
 | Confidence | low, medium, high |
 | Severity | low: corroborated probing with no effect. medium: credible abuse with unresolved impact. high: strong evidence of unauthorized access, exposure or privileged change. |
 
+**Verify before you raise severity.** A candidate is `unverified` until it passes the steps below, and an unverified candidate is reported as low, whatever it looks like. Medium and high are for verified findings only.
+
+1. Name the subject: the account, staff account, client, browser fingerprint, token or route the claim is about. Count the distinct accounts behind a client address, and the distinct clients behind an account, before you write "one client", "one account" or "the same". An address can be a NAT, a VPN, a partner office or a hosted browser used by many people.
+2. Look back. Read up to 7 days before the window end for that subject only, with a filter on its verified identifier. This lookback is for verifying a named candidate. Never use it to search for new candidates, and never count it as coverage. It does not move the checkpoint. State its bounds in the finding.
+3. Compare with the subject's own history and with the population: has this account used this network, country or client before, how many other subjects show the same behaviour in the week, and what is the usual daily count and rate.
+4. Try to disprove it. Write the most likely ordinary explanation and run one read that would show it: the owner active on the account minutes before or during the events, the same action cancelled or repeated by the owner, a shared address, a known integration, a browser on a VPN. Say which read you ran and what it showed.
+5. Check every link you rely on. Two events belong to the same account only when the account identifier is the same. The same network, country, user agent or product flow is not a link. A fingerprint or address shared by many subjects in the week is not a link either.
+
+Then set severity from the evidence:
+
+- low: probing with no effect, anything unverified, and anything the lookback explains as ordinary.
+- medium: verified, the ordinary explanations were tested and did not hold, and impact is unresolved.
+- high: verified evidence of unauthorized access, exposure or a privileged change. An accepted sign-in, a new card or a completed payment is not that evidence without something that shows the actor is not the owner.
+
+An escalation condition from the previous report is a reason to verify, never a reason to raise severity by itself. It is met only when the same subject meets it, shown by identifier. If the previous report did not record enough to compare, re-derive the subject with the lookback. Verify at most three candidates in a run, the most serious first. Report the rest as low and unverified, with the follow-up that would verify them.
+
 Test plausible explanations such as retries, session expiry, scheduled jobs and deployments. Give each material finding a stable privacy-safe reference, a status of new, recurring or escalating, the service, operation, boundary, actor class, target scope, first and last event time, count and denominator, the strongest evidence, every judgment above, and one specific read-only Datadog follow-up. Include the result that would change the assessment. High severity also names the operator escalation. Claims of unauthorized impact need evidence of the violation. Absence claims are limited to the reviewed evidence.
 
-**Watchlist.** Keep one line per active reference for 24 hours after its last observed event, with first and last observation, severity, state and escalation condition. Carry unexpired entries forward from the previous report. Update recurrence only on new evidence. Unresolved medium and high items stay as `Requires operator review` until positive evidence or an operator resolves them. Silence alone resolves nothing.
+**Watchlist.** Keep one line per active reference for 24 hours after its last observed event, with first and last observation, severity, state and escalation condition. Carry unexpired entries forward from the previous report. Update recurrence only on new evidence. Unresolved medium and high items stay as `Requires operator review` until positive evidence or an operator resolves them. Silence alone resolves nothing. A medium or high entry carried from a report that did not verify it is verified now, with the lookback, or lowered to low and unverified. Evidence from the lookback that explains an entry as ordinary is positive evidence and closes it; say so in one Watchlist line, then drop it in the next report.
 
 ## 8. Adaptive improvement
 
@@ -133,12 +149,12 @@ Sections, in order. The runner rejects a report without `## Summary`, `## Covera
 | Section | Content |
 | --- | --- |
 | Time | Investigation time and assigned window in JST, plus the reviewed-through checkpoint. |
-| Summary | Slack preview. Lead with new or escalating material findings, boundary, outcome and key uncertainty. For several findings, use one bullet per line with no blank lines, and bold the service or operation. A quiet complete run gets one scoped sentence. |
+| Summary | Slack preview. Only verified medium and high findings that are new, escalating or have new evidence, with boundary, outcome and key uncertainty. For several findings, use one bullet per line with no blank lines, and bold the service or operation. Low and unverified items stay out of it. A run without such a finding gets one scoped sentence, even when Findings lists low items. |
 | Plain summary | Slack thread reply for readers who are not security specialists. Follow the Plain summary style below. |
 | Coverage issue | Partial or unavailable only. One short paragraph naming the sources and the concrete limitation. Keep telemetry gaps distinct from findings. |
 | Telemetry health | Inventory, material changes and ingestion assessment. |
 | Coverage | Area, source, interval, state and limits, with denominators kept for later comparison. |
-| Findings | Evidence-backed classifications and follow-ups. Routine counts belong in Coverage. |
+| Findings | Evidence-backed classifications and follow-ups. Routine counts belong in Coverage. Start each finding with a heading in exactly this form: `### <reference> — <new\|recurring\|escalating>, <low\|medium\|high>, <verified\|unverified>`. The runner reads these headings to decide what Slack shows. |
 | Watchlist | Active observations and unresolved items that require operator review. |
 | Outstanding coverage | Unresolved intervals, security effect, next action, and reviewed intervals beyond the checkpoint. |
 | Method state | Experiment state, comparison evidence and proposed rule changes, or `none`. |
@@ -156,6 +172,7 @@ Use this shape. Leave out a section that would be empty, except the verdict and 
 _<window in JST> · <full scan | partial scan | scan unavailable> · <data volume>_
 
 **Security — needs attention**
+<Verified medium and high findings only. Leave the section out when there is none; low and unverified items get one sentence under Still watching.>
 1. **<Plain title>** `<severity>`
 <What it is and why it matters, in one or two sentences.>
 _Next: <who should do what>._
