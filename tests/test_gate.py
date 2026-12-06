@@ -154,6 +154,12 @@ class ClaudeTest(unittest.TestCase):
             ("Read", {"file_path": "/etc/hosts"}, True))
         self.assertEqual((calls, reads, blocked), (11, 1, ["datadog:execute_code", "edit", "read", "write"]))
 
+    def test_read_tool_named_without_its_server_prefix_is_a_failed_read_not_a_blocked_call(self):
+        calls, reads, blocked = self.audit(("analyze_datadog_logs", {"query": "env:production"}, True),
+                                           ("load_datadog_skill", {"skill_name": "datadog/logs"}, True),
+                                           ("execute_code", {"code": "…"}, True))
+        self.assertEqual((calls, reads, blocked), (3, 0, ["execute_code"]))
+
     def test_successful_call_outside_the_gate_is_a_violation(self):
         for call in (("mcp__datadog__execute_code", {"code": "…"}, False),
                      ("mcp__sentry__whoami", {}, False),
