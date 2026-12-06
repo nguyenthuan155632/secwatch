@@ -290,6 +290,8 @@ class Claude:
             return "globToolCall", {"globPattern": args.get("pattern"), "path": args.get("path")}
         if name in ("Write", "Edit"):
             return CLAUDE_TOOLS[name], {"path": args.get("file_path")}
+        if name in READ_TOOLS:  # A read tool named without its server prefix. The CLI has no such tool, so it fails.
+            return "mcpToolCall", {"serverIdentifier": DATADOG, "toolName": name}
         return CLAUDE_TOOLS.get(name, name[0].lower() + name[1:] + "ToolCall"), args
 
     @staticmethod
