@@ -108,7 +108,14 @@ An escalation condition from the previous report is a reason to verify, never a 
 
 Test plausible explanations such as retries, session expiry, scheduled jobs and deployments. Give each material finding a stable privacy-safe reference, a status of new, recurring or escalating, the service, operation, boundary, actor class, target scope, first and last event time, count and denominator, the strongest evidence, every judgment above, and one specific read-only Datadog follow-up. Include the result that would change the assessment. High severity also names the operator escalation. Claims of unauthorized impact need evidence of the violation. Absence claims are limited to the reviewed evidence.
 
-**Watchlist.** Keep one line per active reference for 24 hours after its last observed event, with first and last observation, severity, state and escalation condition. Carry unexpired entries forward from the previous report. Update recurrence only on new evidence. Unresolved medium and high items stay as `Requires operator review` until positive evidence or an operator resolves them. Silence alone resolves nothing. A medium or high entry carried from a report that did not verify it is verified now, with the lookback, or lowered to low and unverified. Evidence from the lookback that explains an entry as ordinary is positive evidence and closes it; say so in one Watchlist line, then drop it in the next report.
+**Watchlist.** Keep one line per active reference for 24 hours after its last observed event, with first and last observation, severity, state and escalation condition. Carry unexpired entries forward from the previous report. Update recurrence only on new evidence. Unresolved medium and high items stay as `Requires operator review` until positive evidence or an operator resolves them. Silence alone resolves nothing, but it does end the reminders:
+
+- Reminder window: 24 hours after the item's last new evidence. Inside it, the item may appear in Summary and in the Plain summary. New evidence is an event in the assigned window that belongs to the same subject, shown by identifier. A recount of an unchanged condition is not new evidence.
+- After the reminder window the item stays in the Watchlist only, on one line that ends with `no new evidence since <UTC time>; reminders ended`. Keep it out of Summary and out of the Plain summary.
+- Seven days after its last new evidence, write it once more as `expired unresolved` and drop it from the next report. It is not resolved, and a later event on the same subject opens it again as a finding that names the earlier reference.
+- Each Watchlist line of such an item carries its last-new-evidence time, so the next run can apply these limits without guessing. When the previous report gives no such time, use the item's last observed time.
+
+The site notes may give one item a different reminder window. They may not make a reminder permanent. A medium or high entry carried from a report that did not verify it is verified now, with the lookback, or lowered to low and unverified. Evidence from the lookback that explains an entry as ordinary is positive evidence and closes it; say so in one Watchlist line, then drop it in the next report.
 
 ## 8. Adaptive improvement
 
@@ -188,7 +195,7 @@ _Next: <who should do what>._
 <What this scan could not see and what that means. Include coverage gaps here.>
 
 **Still watching**
-<One or two sentences on watchlist items and a notable experiment result.>
+<One or two sentences on watchlist items that have new evidence in this window or are inside their reminder window, and a notable experiment result. Leave the section out when there is none. Never repeat an item whose reminders ended.>
 ```
 
 Before finishing, account for every assigned interval and all five areas, including low-volume sources. Check truncation, outcomes, classifications, denominators, watchlist timestamps, privacy and the header. If a mandatory check failed, record the affected work and use the matching status. The runner publishes the report and sends Slack. Never claim delivery.
