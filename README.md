@@ -21,6 +21,7 @@ secwatch/
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
 │   ├── proposals.py           Read-only summary of adaptive experiments across reports
+│   ├── services.py            Production service inventory for `--service`
 │   ├── schedule.py            Installs, starts, stops or removes the launchd job
 │   └── playbook/              Packaged defaults
 │       ├── playbook.md        What the agent investigates and how it reports
@@ -147,6 +148,8 @@ Commands work from any directory.
 | `secwatch doctor` | Checks that Datadog MCP is `ready`, counts the allowed and denied tools and the denied MCP servers, validates the Slack token with `auth.test` (posts nothing), and shows the state directory and any playbook overrides. Changes nothing. | After setup, after a `requires_authentication` failure, after changing Cursor MCP servers. |
 | `secwatch login` | Opens the Datadog MCP browser login for the isolated workspace. | First setup, or when `doctor` reports `requires_authentication`. |
 | `secwatch proposals [--days N]` | Lists adaptive query experiments from the last N days of reports (default 14) and which ones are ready to promote. Read-only. | Weekly, or when a report mentions a promising experiment. |
+| `secwatch services [TEXT] [--refresh]` | Lists the production service names Datadog saw in the last 24 hours, with their log sources and volumes. `TEXT` matches anywhere in the name; a value with `*` must match the whole name. The list is saved, and `--refresh` asks Datadog again through an agent run. | To find the names for `--service`. |
+| `secwatch scan --service PATTERN` | Runs one scan of the matching services only, for example `--service 'storefront*' --service image-worker`. A scoped scan keeps its own reports and checkpoint under `scopes/`, so it never moves the checkpoint of the full scan. Slack and the report name the scope. | To look closely at one system, for example after a release. |
 | `secwatch schedule install [--interval S]` | Writes `~/Library/LaunchAgents/com.secwatch.scan.plist` and loads it. It runs `secwatch scan` every S seconds (default 3600, at least 600 and longer than the agent timeout) and logs to `~/Library/Logs/secwatch.log`. Running it again replaces the job. | After setup, or to change the interval. |
 | `secwatch schedule stop` | Disables and unloads the job but keeps the plist. It stays stopped across logins and reboots. A scan in progress is terminated, and its window is retried later. | To pause scans. |
 | `secwatch schedule start` | Enables and loads a stopped job. The next scan runs after one interval. | To resume after `stop`. |

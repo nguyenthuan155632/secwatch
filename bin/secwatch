@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Run secwatch from a source checkout without installing it.
-# Usage: secwatch [scan | doctor | login | proposals [--days N] | schedule <action>] [--agent cursor|claude]
+# Usage: secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N] | services [TEXT] [--refresh]
+#                 | schedule <action>] [--agent cursor|claude]
 # `schedule install` needs the installed command, not this wrapper.
 set -euo pipefail
 export PYTHONPATH="${0:A:h:h}/src"

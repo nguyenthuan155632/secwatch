@@ -63,8 +63,12 @@ def privacy_issue(text, secrets=()):
     return None
 
 
-def validate(report, start, end, secrets=()):
-    """Validate a draft for the assigned window. Return (body, reviewed_through, status)."""
+def validate(report, start, end, secrets=(), services=()):
+    """Validate a draft for the assigned window. Return (body, reviewed_through, status).
+
+    A service-scoped report must carry a `## Scope` section that names every assigned pattern, so a
+    reader can never take it for a scan of everything.
+    """
     reported_start, reported_end, through, status = read_header(report)
     if (reported_start, reported_end) != (start, end):
         raise ValueError("The report window differs from the assigned window")
@@ -72,9 +76,13 @@ def validate(report, start, end, secrets=()):
     if not body:
         raise ValueError("The report has no investigation results")
     required = REQUIRED_SECTIONS if status == "complete" else (*REQUIRED_SECTIONS, "Coverage issue")
+    required = (*required, "Scope") if services else required
     missing = [name for name in required if not re.search(rf"^## {re.escape(name)}[ \t]*$", body, re.M)]
     if missing:
         raise ValueError(f"The report is missing required sections: {', '.join(missing)}")
+    scope = re.search(r"^## Scope[ \t]*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+    if services and not all(f"`{pattern}`" in scope[1] for pattern in services):
+        raise ValueError("The Scope section does not name every assigned service pattern")
     issue = privacy_issue(report, secrets)
     if issue:
         raise ValueError(f"The report contains {issue} and was not published")
@@ -138,7 +146,11 @@ def finding_headings(body):
     return alerting, quiet
 
 
-def slack_summary(body, start, end, through, status, path):
+def scope_line(services):
+    return "Services: " + ", ".join(f"`{pattern}`" for pattern in services)
+
+
+def slack_summary(body, start, end, through, status, path, services=()):
     """Slack preview. Attack-source IPs stay in the detailed report only."""
     summary = section_preview(body, "Summary")
     limitation = section_preview(body, "Coverage issue")
@@ -165,7 +177,7 @@ def slack_summary(body, start, end, through, status, path):
     elif through < end:
         sections.append(f"*Next scan*\nResumes at {through.astimezone(JST):%Y-%m-%d %H:%M:%S} JST.")
     sections.append(f"*Report*\n`{path}`")
-    header = f"*{title}*\n_{jst_range(start, end)}_"
+    header = f"*{title}*\n_{jst_range(start, end)}_" + (f"\n{scope_line(services)}" if services else "")
     return without_ips("\n\n".join([header, *sections]))
 
 

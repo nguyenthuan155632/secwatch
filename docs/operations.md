@@ -10,6 +10,8 @@
 | `/Users/Shared/secwatch/workspace/` | Isolated agent workspace. Reset every run, including `.cursor/`. Must be outside `$HOME`. |
 | `~/.local/state/secwatch/reports/` | Published reports. The latest header is the checkpoint. Change the base with `state_dir`. |
 | `~/.local/state/secwatch/undelivered/` | Slack summaries of published reports that Slack did not accept. The next run sends them first, marked as delayed, and deletes them. |
+| `~/.local/state/secwatch/scopes/<name>/` | Reports and checkpoint of a service-scoped scan (`scan --service …`). The name is the first pattern plus a short digest of the pattern set. |
+| `~/.local/state/secwatch/services.json` | Saved result of `secwatch services`: service names, sources and counts. No customer data. |
 | `~/.local/state/secwatch/first-window-start.utc` | First-run marker. Removed after the first publication. |
 | `~/Library/Logs/secwatch.log` | launchd stdout and stderr, with one `Published …` line per scan. |
 

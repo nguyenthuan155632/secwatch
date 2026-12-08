@@ -14,8 +14,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from secwatch import gate, notify, proposals
-from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, slack_summary,
-                             thread_summary, validate)
+from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, scope_line,
+                             slack_summary, thread_summary, validate)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
@@ -50,15 +50,18 @@ def latest_report(reports):
 def experiment_due(config, end):
     """True unless a report from the last `experiment_hours` already recorded an experiment."""
     since = end - timedelta(hours=config.experiment_hours)
+    if config.services:  # Experiments compare against the full population.
+        return False
     return not config.experiment_hours or not any(proposals.experiments(config.reports, since))
 
 
-def instructions(start, end, previous, budget, experiment=True, gap=None):
+def instructions(start, end, previous, budget, experiment=True, gap=None, services=()):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
         f"time_budget_minutes: {budget // 60}\nadaptive_experiment: {'allowed' if experiment else 'skip'}\n"
         f"unreviewed_gap: {'/'.join(time.strftime(UTC_FORMAT) for time in gap) if gap else 'none'}\n"
+        f"service_scope: {' '.join(services) or 'all'}\n"
     )
 
 
@@ -132,7 +135,7 @@ def deliver_held(config):
 def investigate(config, end):
     reports = private_dir(config.reports)
     previous = latest_report(reports)
-    first_start = config.state_dir / "first-window-start.utc"
+    first_start = config.scope_dir / "first-window-start.utc"
     if previous:
         try:
             start = read_header(previous.read_text(encoding="utf-8"))[2]
@@ -167,23 +170,24 @@ def investigate(config, end):
         servers, tools = agent.preflight(config)
         gate.stage(config.workspace, playbook_files(config), previous, agent.files(servers, tools, Path.home()))
         stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout,
-                                                  experiment_due(config, end), gap), tools)
+                                                  experiment_due(config, end), gap, config.services), tools)
         calls, reads, blocked = gate.audit(stream, config.workspace, agent)
         draft = gate.read_draft(config.workspace)
-        body, through, status = validate(draft, start, end, runner_secrets(config))
+        body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
         if through > start and not reads:
             raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
         publish(draft, target)
     except (OSError, ValueError, gate.GateError) as error:
-        alert(config, f"*Production security scan failed*\n_{jst_range(start, end)}_\n\n"
+        alert(config, f"*Production security scan failed*\n_{jst_range(start, end)}_\n"
+              + (f"{scope_line(config.services)}\n" if config.services else "") + "\n"
               f"*Coverage*\nThe runner could not publish a valid report: {error}\n\n"
               "*Next scan*\nRetries this window.")
         raise
 
     first_start.unlink(missing_ok=True)
-    print(f"Published {target.name}: {status or 'legacy'}, {calls} tool calls, {reads} Datadog reads, "
+    print(f"Published {display(target) if config.services else target.name}: {status or 'legacy'}, {calls} tool calls, {reads} Datadog reads, "
           f"{len(blocked)} blocked" + (f" ({', '.join(blocked)})" if blocked else ""))
-    message = slack_summary(body, start, end, through, status, display(target))
+    message = slack_summary(body, start, end, through, status, display(target), config.services)
     if blocked:
         message += (f"\n\n*Gate*\nBlocked {len(blocked)} tool call(s) outside the Datadog read gate "
                     f"({', '.join(blocked)}). Check the reviewed telemetry for prompt-injection content.")

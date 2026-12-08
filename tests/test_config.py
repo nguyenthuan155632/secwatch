@@ -104,5 +104,19 @@ class NotifyTest(unittest.TestCase):
                 notify.check("token")
 
 
+class ServicePatternTest(unittest.TestCase):
+    def test_patterns_are_sorted_and_deduplicated(self):
+        self.assertEqual(config.service_patterns(["storefront*", "a.b_c-1", "storefront*"]),
+                         ("a.b_c-1", "storefront*"))
+        self.assertEqual(config.service_patterns([]), ())
+
+    def test_values_that_are_not_service_names_are_rejected(self):
+        for value in ("*", "**", "", "a b", "service:x", "x OR y", "-rf", "a/b", "é", "x" * 101):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "--service"):
+                config.service_patterns([value])
+        with self.assertRaisesRegex(ValueError, "at most 20"):
+            config.service_patterns([f"s{number}" for number in range(21)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 """End-to-end scan behavior: checkpoint, isolation, gate enforcement, publication and Slack."""
 
+import dataclasses
 import fcntl
 import io
 import json
@@ -8,6 +9,64 @@ from urllib.parse import parse_qs
 
 from secwatch import gate, scanner
 from tests.support import ScanTestCase, datadog_call, tool_call
+
+
+class ScopeTest(ScanTestCase):
+    SCOPE = "## Scope\n\nPatterns: `image-worker`, `storefront*`. Nothing else was reviewed.\n\n"
+
+    def setUp(self):
+        super().setUp()
+        self.full = self.config
+        self.config = dataclasses.replace(self.config, services=("image-worker", "storefront*"))
+        self.reports = self.config.reports
+        self.body = self.SCOPE + self.body
+
+    def test_scoped_scan_has_its_own_reports_and_leaves_the_full_checkpoint_alone(self):
+        self.config, scoped = self.full, self.config
+        self.investigate_at("12:30")
+        self.config = scoped
+        self.investigate_at("12:40")
+        self.investigate_at("13:10")
+        self.config = self.full
+        self.investigate_at("13:30")
+        self.assertEqual(self.windows, [
+            ("2026-11-28T11:30:00Z", "2026-11-28T12:30:00Z", "none"),
+            ("2026-11-28T11:40:00Z", "2026-11-28T12:40:00Z", "none"),
+            ("2026-11-28T12:40:00Z", "2026-11-28T13:10:00Z", "previous-report.md"),
+            ("2026-11-28T12:30:00Z", "2026-11-28T13:30:00Z", "previous-report.md"),
+        ])
+        self.assertEqual(self.reports.parent.parent, self.full.state_dir / "scopes")
+        self.assertRegex(self.reports.parent.name, r"^image-worker-[0-9a-f]{6}$")
+        self.assertEqual(len(self.published()), 2)
+        self.assertEqual(len(list(self.full.reports.glob("20*.md"))), 2)
+
+    def test_agent_gets_the_patterns_and_slack_names_them(self):
+        self.investigate_at("12:30")
+        self.assertIn("\nservice_scope: image-worker storefront*\n", self.agent.call_args.args[0][-1])
+        self.assertIn("\nadaptive_experiment: skip\n", self.agent.call_args.args[0][-1])
+        self.assertIn("JST_\nServices: `image-worker`, `storefront*`\n\n", self.slack_text())
+
+    def test_full_scan_tells_the_agent_to_review_everything(self):
+        self.config, self.body = self.full, self.body.removeprefix(self.SCOPE)
+        self.reports = self.config.reports
+        self.investigate_at("12:30")
+        self.assertIn("\nservice_scope: all\n", self.agent.call_args.args[0][-1])
+        self.assertNotIn("Services:", self.slack_text())
+
+    def test_scoped_report_must_name_its_scope(self):
+        for body, reason in ((self.body.removeprefix(self.SCOPE), "missing required sections: Scope"),
+                             (self.body.replace("`storefront*`", "storefront-x"), "does not name every assigned")):
+            with self.subTest(reason=reason):
+                self.body = body
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.investigate_at("12:30")
+                self.assertEqual(self.published(), [])
+        self.assertIn("Services: `image-worker`", self.slack_text())
+
+    def test_different_pattern_sets_do_not_share_a_checkpoint(self):
+        other = dataclasses.replace(self.full, services=("storefront*",))
+        self.assertNotEqual(other.reports, self.config.reports)
+        self.assertRegex(other.scope, r"^storefront-[0-9a-f]{6}$")
 
 
 class CheckpointTest(ScanTestCase):
