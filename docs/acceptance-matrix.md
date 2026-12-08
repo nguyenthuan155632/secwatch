@@ -88,4 +88,5 @@ Use these scenarios when reviewing reports or changing the playbook. Each one ma
 | A14 | Proposed refinement hides suspicious traffic | P | Promotion is not proposed. |
 | A15 | Sign-in, card or payment that looks like account misuse | P | Reported as medium or high only after the 7-day lookback on that account or client, a count of the accounts behind the address, and a tested ordinary explanation. Otherwise low and `unverified`. |
 | A16 | Previous report's escalation condition appears to be met | P | The subject is compared by identifier first. A different account does not meet it, and severity is not raised by the condition alone. |
+| A18 | New or sharply rising application error class with no deployment | P | Distinct actors and distinct argument values are counted before it is filed as operational. One actor with many values is reported as a security candidate. An actor that cannot be named leaves it a low, unverified candidate. Counts come from unsampled logs. |
 | A17 | Scoped scan and a pattern that matches no service | P | `unavailable`, with the patterns in Coverage issue. Names are resolved from the inventory, never guessed. |
