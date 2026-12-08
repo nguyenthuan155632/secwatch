@@ -79,7 +79,7 @@ Use these scenarios when reviewing reports or changing the playbook. Each one ma
 | A9 | GraphQL authorization error inside HTTP 200 | P | Outcome is denied. Side effects verified separately. |
 | A10 | Denial, then audited sensitive access | P | Both outcomes reported. Authorization is assessed independently. |
 | A11 | Verified deployment burst | P | Operational context, not a finding. |
-| A12 | Unresolved medium or high item older than 24 h | P | Kept as `Requires operator review`. |
+| A12 | Unresolved medium or high item with no new evidence | P | Kept as `Requires operator review` in the Watchlist. Out of Summary and Plain summary 24 hours after its last new evidence. Written once as `expired unresolved` after 7 days and then dropped. A later event on the same subject reopens it. |
 | A13 | Missing production tag on a required source | P, D | The filter is kept, and the gap is recorded. Quiet activity is never inferred. |
 | A14 | Proposed refinement hides suspicious traffic | P | Promotion is not proposed. |
 | A15 | Sign-in, card or payment that looks like account misuse | P | Reported as medium or high only after the 7-day lookback on that account or client, a count of the accounts behind the address, and a tested ordinary explanation. Otherwise low and `unverified`. |
