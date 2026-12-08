@@ -5,8 +5,10 @@ workspace. The agent workspace must sit outside the home directory so one permis
 agent every file under home (reports, credentials, Cursor state, this config directory).
 """
 
+import hashlib
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,8 @@ DEFAULT_TIMEOUT_MINUTES = 40  # Below the hourly schedule, so a stuck agent neve
 DEFAULT_SETTLE_MINUTES = 5  # Datadog indexes most logs within a few minutes of the event.
 DEFAULT_MAX_WINDOW_HOURS = 2  # An older checkpoint is skipped up to this point, so one scan stays affordable.
 DEFAULT_EXPERIMENT_HOURS = 24  # One adaptive experiment a day. Each one lengthens that scan.
+SERVICE_PATTERN = re.compile(r"[A-Za-z0-9*][A-Za-z0-9._*-]{0,99}")  # A Datadog service name, with `*` as wildcard.
+MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
         "max_window_hours"}
@@ -42,6 +46,7 @@ class Config:
     claude_model: str = ""  # Empty means the Claude CLI default.
     max_window: int = 0  # Longest window in seconds. Older time is skipped and reported. 0 means no limit.
     datadog_mcp_url: str = DEFAULT_DATADOG_MCP_URL  # Claude CLI only. Cursor reads its own ~/.cursor/mcp.json.
+    services: tuple = ()  # Service name patterns from `--service`. Empty means every production service.
 
     @property
     def playbook_overrides(self):
@@ -49,11 +54,39 @@ class Config:
         return self.config_dir / "playbook"
 
     @property
+    def scope(self):
+        """Directory name for a service-scoped scan, or "" for a scan of everything.
+
+        The readable part comes from the first pattern. The digest keeps two pattern sets apart.
+        """
+        if not self.services:
+            return ""
+        label = re.sub(r"[^a-z0-9]+", "-", self.services[0].lower()).strip("-") or "services"
+        return f"{label[:40]}-{hashlib.sha256(','.join(self.services).encode()).hexdigest()[:6]}"
+
+    @property
+    def scope_dir(self):
+        """Where the checkpoint lives. A scoped scan has its own, so it never moves the full scan's checkpoint."""
+        return self.state_dir / "scopes" / self.scope if self.services else self.state_dir
+
+    @property
     def reports(self):
-        return self.state_dir / "reports"
+        return self.scope_dir / "reports"
 
     def slack_token(self):
         return read_secret(self.config_dir / "slack.token")
+
+
+def service_patterns(values):
+    """Validate `--service` values. Return them sorted and without duplicates."""
+    patterns = tuple(sorted(set(values)))
+    if len(patterns) > MAX_SERVICE_PATTERNS:
+        raise ValueError(f"--service accepts at most {MAX_SERVICE_PATTERNS} patterns")
+    for pattern in patterns:
+        if not SERVICE_PATTERN.fullmatch(pattern) or not pattern.strip("*"):
+            raise ValueError(f"--service `{pattern}` must be a service name of letters, digits, `.`, `_` and `-`, "
+                             "with `*` as a wildcard, for example `storefront*`")
+    return patterns
 
 
 def read_secret(path):

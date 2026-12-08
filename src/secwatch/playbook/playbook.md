@@ -23,9 +23,18 @@ Keep these out of the report: keys, passwords, tokens, cookies, session IDs, aut
 
 ## 3. Inputs and order of work
 
-The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes`, `adaptive_experiment` (`allowed` or `skip`) and `unreviewed_gap` (`none`, or a UTC interval `start/end`). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
+The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes`, `adaptive_experiment` (`allowed` or `skip`), `unreviewed_gap` (`none`, or a UTC interval `start/end`) and `service_scope` (`all`, or service name patterns separated by spaces, with `*` as a wildcard). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
 
 When `unreviewed_gap` is an interval, the runner skipped it because the checkpoint was too old to review in one run. The window then starts after the previous report's checkpoint, and that is not a contradiction. Do not query the gap. Name it under Outstanding coverage as never reviewed, and say in Blind spots of the Plain summary that it was skipped.
+
+When `service_scope` is not `all`, this run reviews only the matching services:
+
+- Resolve the patterns first. Take the production inventory for the window grouped by service, across logs and spans, and keep the service names that match a pattern as a whole name, ignoring case. Do not guess names, and do not add a service because it looks related.
+- Add a filter on the resolved service names to every later query, next to `env:production`. The verification lookback of section 7 keeps the same filter, with one exception: you may read another service for a named subject when that is the only way to verify a candidate found in scope, and you say so in the finding.
+- Run all five passes on the resolved services. A pass that has no telemetry in scope is `verified zero` or `missing expected telemetry`, with the reason.
+- If no production service matches, write an `unavailable` report whose Coverage issue says so and lists the patterns.
+- Write a `## Scope` section directly after Time. It lists each assigned pattern in backticks exactly as given, the resolved service names with their log and span counts, and one sentence that the rest of production was not reviewed. Start the Summary and the verdict line of the Plain summary with the scope, and limit every "nothing found" statement to it.
+- The previous report belongs to the same scope. Sign-in, payment and other shared services are outside the scope unless a pattern matches them, so name them under Blind spots.
 
 Work in this order:
 
@@ -156,6 +165,7 @@ Sections, in order. The runner rejects a report without `## Summary`, `## Covera
 | Section | Content |
 | --- | --- |
 | Time | Investigation time and assigned window in JST, plus the reviewed-through checkpoint. |
+| Scope | Only when `service_scope` is not `all`: the assigned patterns, the resolved services and the statement that nothing else was reviewed. The runner rejects a scoped report without it. |
 | Summary | Slack preview. Only verified medium and high findings that are new, escalating or have new evidence, with boundary, outcome and key uncertainty. For several findings, use one bullet per line with no blank lines, and bold the service or operation. Low and unverified items stay out of it. A run without such a finding gets one scoped sentence, even when Findings lists low items. |
 | Plain summary | Slack thread reply for readers who are not security specialists. Follow the Plain summary style below. |
 | Coverage issue | Partial or unavailable only. One short paragraph naming the sources and the concrete limitation. Keep telemetry gaps distinct from findings. |

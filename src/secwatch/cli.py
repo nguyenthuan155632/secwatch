@@ -1,6 +1,7 @@
 """Command line entry point.
 
-secwatch [scan | doctor | login | proposals [--days N]
+secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
+          | services [TEXT or PATTERN] [--refresh]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude]
 """
@@ -14,8 +15,11 @@ from datetime import datetime
 from pathlib import Path
 
 from secwatch import config as settings
-from secwatch import gate, notify, proposals, scanner, schedule
+from secwatch import gate, notify, proposals, scanner, schedule, services
 from secwatch.report import UTC
+
+
+SCHEDULE_ACTIONS = ("install", "start", "stop", "status", "remove")
 
 
 def doctor(config):
@@ -79,13 +83,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="secwatch", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="scan",
-                        choices=("scan", "doctor", "login", "proposals", "schedule"),
+                        choices=("scan", "doctor", "login", "proposals", "services", "schedule"),
                         help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
                              "proposals lists adaptive experiments and rules ready to promote; "
+                             "services lists production service names, filtered by an optional text or pattern; "
                              "schedule installs, starts, stops, shows or removes the launchd job")
-    parser.add_argument("action", nargs="?", choices=("install", "start", "stop", "status", "remove"),
-                        help="schedule: install, start, stop, status or remove")
+    parser.add_argument("action", nargs="?",
+                        help="schedule: install, start, stop, status or remove. services: text or pattern to match")
+    parser.add_argument("--service", action="append", default=[], metavar="PATTERN",
+                        help="scan: review only matching services, for example `storefront*`. Repeat for more. "
+                             "A scoped scan keeps its own reports and checkpoint")
+    parser.add_argument("--refresh", action="store_true",
+                        help="services: ask Datadog again instead of using the saved list")
     parser.add_argument("--days", type=int, default=14, help="proposals: how many days of reports to read")
     parser.add_argument("--interval", type=int, default=schedule.DEFAULT_INTERVAL,
                         help="schedule install: seconds between scans (default 3600)")
@@ -94,12 +104,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
-    if (args.command == "schedule") != (args.action is not None):
-        parser.error("use `schedule install|start|stop|status|remove`; those actions apply only to schedule")
+    if args.command == "schedule" and args.action not in SCHEDULE_ACTIONS:
+        parser.error("use `schedule install|start|stop|status|remove`")
+    if args.command not in ("schedule", "services") and args.action is not None:
+        parser.error(f"`{args.command}` takes no argument `{args.action}`")
+    if args.service and args.command != "scan":
+        parser.error("--service applies only to scan")
+    if args.refresh and args.command != "services":
+        parser.error("--refresh applies only to services")
     try:
-        config = dataclasses.replace(settings.load(), agent_kind=args.agent)
+        config = dataclasses.replace(settings.load(), agent_kind=args.agent,
+                                     services=settings.service_patterns(args.service))
         if args.command == "proposals":
             show_proposals(config, args.days)
+        elif args.command == "services":
+            services.show(config, args.action, args.refresh)
         elif args.command == "schedule":
             manage_schedule(config, args.action, args.interval)
         else:
