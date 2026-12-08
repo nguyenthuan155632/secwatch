@@ -76,12 +76,22 @@ Run all five passes independently. Look at short bursts and longer buckets. Look
 | Area | Detect and verify |
 | --- | --- |
 | Edge and application | Compare client, service, route family, operation, target breadth, cadence and outcome. Check distinct-route breadth, concentrated and distributed traffic, and operations that succeed after failures. Distinguish edge status, upstream status and application outcome. A 2xx can carry GraphQL authorization errors or only acknowledge a job, and a 4xx does not rule out side effects. Ordinary 401, 403, 404 and 5xx traffic needs corroboration before it is security-relevant. |
-| Identity and sessions | Aggregate actor, target, client class, auth method and outcome. Look for one-to-many and many-to-one failures, spraying and stuffing, unusual success, session issuance, refresh or exchange, MFA reset, recovery and password change. Link suspicious identity events to later session use, access, privilege or data operations, without requiring a failure threshold. |
+| Identity and sessions | Aggregate actor, target, client class, auth method and outcome. Look for one-to-many and many-to-one failures, spraying and stuffing, unusual success, session issuance, refresh or exchange, MFA reset, recovery and password change. Link suspicious identity events to later session use, access, privilege or data operations, without requiring a failure threshold. Treat a block, session revocation, password reset or MFA reset at the identity service as a lead: check whether the same principal keeps making authenticated requests afterward, on that service and on others. A downstream service that mints its own long-lived session from an initial sign-in may never re-check the identity service, so a revocation there does not reach it; continued authenticated activity by a revoked principal is a credible finding, not expected traffic. Correlate by the identity-service principal, since the downstream records may carry no actor identifier of their own. |
 | Authorization and privilege | Check access independently of sign-in. Look for resource or tenant enumeration, denials followed by related access, role and permission changes, admin actions, credential and service-account lifecycle, impersonation and delegation. Verify actor, scope, decision and effect. Establish the boundary before claiming a tenant isolation violation. |
-| Sensitive data and business actions | Prioritize sensitive reads, downloads, exports, refunds and high-value mutations. Compare event and distinct resource counts, actor class, volume, destination and outcome. Trace accepted asynchronous operations to completion. A large response alone does not establish exfiltration. |
+| Sensitive data and business actions | Prioritize sensitive reads, downloads, exports, refunds and high-value mutations. Compare event and distinct resource counts, actor class, volume, destination and outcome. Trace accepted asynchronous operations to completion. A large response alone does not establish exfiltration. A successful listing that returns broad metadata — storage paths, owner or tenant identifiers, cross-subject rows — to a low-privilege or unexpected actor is a sensitive read in its own right, even when no content fetch follows it. When an endpoint answers with a redirect, a presigned URL or a public object-store URL, the content retrieval happens off this telemetry: do not read the absence of a download event as absence of exfiltration. Name it as a blind spot and assess the exposure from what the listing returned. |
 | Cloud and workload | Use Datadog runtime, network and storage sources only. Look for unusual execution, secret access, permission changes, process or container activity, storage access and outbound transfer. Verify deployments, scaling and jobs through Datadog. State any missing runtime or network visibility. |
 
 Actor classes: anonymous client, authenticated principal, service account, workload identity, admin principal, internal automation, trusted integration, unknown. An IP is a network indicator. Validate forwarding headers and account for NAT, shared egress and IPv6 rotation. A self-declared crawler user agent is not enough for attribution or exclusion.
+
+**Error bursts are leads, not only operations.** An application error is filed as operational only after you have looked at who causes it. Probing an API often shows up first as a new or sharply rising error class, because guessed identifiers, missing arguments and unexpected values make the code fail in ways normal clients never trigger. For every error class that is new in the window, or at least five times its count in the previous report, with no deployment that explains it:
+
+- Count the distinct actors behind it (account, session, client address, whichever the telemetry carries) and the distinct values of the argument that varies (identifier, code, path, field name).
+- One actor with many distinct values is enumeration or fuzzing. Many actors with one value each is a broken link or a release problem. One actor repeating one value is a client retry loop.
+- Check whether the requests come from the product's own client. Signs that they do not: an API operation the front end never sends, an unnamed or hand-written query, schema or field discovery, sequential or guessed identifiers, test-like values, a request rate no person produces.
+- When the telemetry cannot name the actor, say so and treat the question as open. Report the burst as a low, unverified security candidate with the counts you have. Do not file it under operations.
+- Follow the same actor into the other areas for the window: sign-in and registration, writes that succeeded, coupon or payment operations, and the same error on other services.
+
+A sampled source gives a floor, never a volume. Before you count requests or errors from traces, find out whether they are sampled, and prefer the unsampled request log for counts. Use the sampled records to name the actor.
 
 Run a bounded cross-area pass on material candidates. Prefer request, trace or audit IDs and verified actor-target links with compatible time order. Shared timestamps alone are weak. Rate each link as confirmed, plausible or unsupported.
 
@@ -111,7 +121,7 @@ Then set severity from the evidence:
 
 - low: probing with no effect, anything unverified, and anything the lookback explains as ordinary.
 - medium: verified, the ordinary explanations were tested and did not hold, and impact is unresolved.
-- high: verified evidence of unauthorized access, exposure or a privileged change. An accepted sign-in, a new card or a completed payment is not that evidence without something that shows the actor is not the owner.
+- high: verified evidence of unauthorized access, exposure or a privileged change. An accepted sign-in, a new card or a completed payment is not that evidence without something that shows the actor is not the owner. A block or credential revocation of that same principal at the identity service, before the action, is such evidence: an authenticated action after it indicates access that should no longer exist.
 
 An escalation condition from the previous report is a reason to verify, never a reason to raise severity by itself. It is met only when the same subject meets it, shown by identifier. If the previous report did not record enough to compare, re-derive the subject with the lookback. Verify at most three candidates in a run, the most serious first. Report the rest as low and unverified, with the follow-up that would verify them.
 
@@ -196,6 +206,7 @@ _Next: <who should do what>._
 
 **Other issues (not security)**
 - `<service>` — <what went wrong, with the count that matters and JST time if it was a burst>. _<Why it may matter or who should look.>_
+<Only problems that passed the error-burst check of section 6. A burst whose actors were not counted goes under Security or Still watching, not here.>
 <Include every operational problem the report records: application errors and exceptions, failed payments or jobs, failing third-party APIs, error bursts, misconfiguration warnings, fired monitors, telemetry or tooling failures. Group related lines by service. Most notable first.>
 
 **Everything else looked normal**
