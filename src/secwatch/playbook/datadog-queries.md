@@ -23,3 +23,10 @@ Field semantics and query patterns observed in this deployment's production tele
 
 - Group short-bucket 404s by verified client and distinct paths even when fixed probes return zero. One observed enumeration burst produced hundreds of 404s across hundreds of unrelated paths in a few seconds. Verify path mix, cadence and outcomes before classifying enumeration.
 - A per-client denied-login threshold (for example 90 in 30 minutes) is triage only. Investigate credible sequences below it too.
+
+## Distributed clients
+
+- A per-address top-N list never shows a client that changes address on every request. Group server spans by `@http.useragent` with a count and the cardinality of `@http.client_ip`, first across all production services, then by service and status for a string that stands out.
+- Group on the raw string. The parsed browser family puts a truncated or hand-typed browser string in the same group as real browsers.
+- To see what such a client wrote, take the trace IDs of its requests and group the other spans of those traces by operation and resource. Database inserts and object-store writes in them are its effects. The same join shows which tables its reads touched.
+- Spans are sampled, so these counts are floors. Use them to name the signature, then count on the request log when it carries the user agent.

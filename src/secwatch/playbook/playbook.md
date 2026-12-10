@@ -83,10 +83,27 @@ Run all five passes independently. Look at short bursts and longer buckets. Look
 
 Actor classes: anonymous client, authenticated principal, service account, workload identity, admin principal, internal automation, trusted integration, unknown. An IP is a network indicator. Validate forwarding headers and account for NAT, shared egress and IPv6 rotation. A self-declared crawler user agent is not enough for attribution or exclusion.
 
+**One actor can use many addresses.** A rotating proxy gives every request a new client address, often on consumer networks in the service's own country. Grouped by address, that traffic is hundreds of clients with one request each, and nothing stands out. In the edge pass, and before you call any population "many unrelated clients", group the same traffic by properties that do not change with the address:
+
+- The exact user agent string, counted together with the distinct addresses behind it, across all services. A string with about as many addresses as requests, at more than a few dozen requests, is one distributed client until shown otherwise.
+- Client shape. A command-line or library agent, a bare or truncated browser string, or a browser string without the parts every real browser sends, calling an API directly with none of the page and asset requests a browser makes around it.
+- Behaviour. The same hand-written or unnamed API operations, the same guessed paths or the same sequence of calls, arriving from different addresses within minutes, on one service or on several unrelated ones.
+
+Treat a signature that passes these checks as one actor of class anonymous client. Say that the attribution is by signature, and keep its confidence at medium or lower. Then:
+
+- Count its requests, addresses, services and outcomes over the whole window, and give its timeline in 5-minute buckets. Do not report it per address or per service.
+- Follow it into the other areas as you would the actor behind an error burst.
+- A common agent string is also sent by ordinary integrations. Split the string by operation, and compare with the same string in the section 7 lookback, before you attribute all of it to one actor.
+- When it is still active in the last 10 minutes of the window, write `active at window end` in the finding. Its Watchlist line gives the signature and the services, never a list of addresses, so the next run can look for it first.
+
+**A write from an anonymous client is an effect, whatever the status.** When an unauthenticated actor, or one attributed by signature, calls an operation that creates something (an upload, a record, a message, a checkout), find out whether it was stored. Read the database and storage operations inside the same traces, or the application log line of the request. Write `attempted` only when that read shows no write. When something was stored, say what kind of thing, how many times at least, and whether the actor could read it back. A protection that logs a failed check and lets the request continue, such as a request-forgery or signature check in report-only mode, is not a denial: count its warnings by actor.
+
+**A fired monitor names a condition, not an actor.** Before you explain a monitor alert with a candidate, check that the candidate matches the monitor's own condition (kind of network, status, route) as well as its time. An alert about one kind of client that you explain with a different kind is unexplained. Keep it as a lead and look for the client it describes.
+
 **Error bursts are leads, not only operations.** An application error is filed as operational only after you have looked at who causes it. Probing an API often shows up first as a new or sharply rising error class, because guessed identifiers, missing arguments and unexpected values make the code fail in ways normal clients never trigger. For every error class that is new in the window, or at least five times its count in the previous report, with no deployment that explains it:
 
 - Count the distinct actors behind it (account, session, client address, whichever the telemetry carries) and the distinct values of the argument that varies (identifier, code, path, field name).
-- One actor with many distinct values is enumeration or fuzzing. Many actors with one value each is a broken link or a release problem. One actor repeating one value is a client retry loop.
+- One actor with many distinct values is enumeration or fuzzing. One actor repeating one value is a client retry loop. Many actors with one value each is a broken link or a release problem, but only after the signature grouping above ("One actor can use many addresses") shows that they are unrelated clients. Many addresses with one request each and one signature is one actor with many distinct values.
 - Check whether the requests come from the product's own client. Signs that they do not: an API operation the front end never sends, an unnamed or hand-written query, schema or field discovery, sequential or guessed identifiers, test-like values, a request rate no person produces.
 - When the telemetry cannot name the actor, say so and treat the question as open. Report the burst as a low, unverified security candidate with the counts you have. Do not file it under operations.
 - Follow the same actor into the other areas for the window: sign-in and registration, writes that succeeded, coupon or payment operations, and the same error on other services.
@@ -111,11 +128,11 @@ Assess these dimensions separately:
 
 **Verify before you raise severity.** A candidate is `unverified` until it passes the steps below, and an unverified candidate is reported as low, whatever it looks like. Medium and high are for verified findings only.
 
-1. Name the subject: the account, staff account, client, browser fingerprint, token or route the claim is about. Count the distinct accounts behind a client address, and the distinct clients behind an account, before you write "one client", "one account" or "the same". An address can be a NAT, a VPN, a partner office or a hosted browser used by many people.
+1. Name the subject: the account, staff account, client, browser fingerprint, client signature, token or route the claim is about. Count the distinct accounts behind a client address, and the distinct clients behind an account, before you write "one client", "one account" or "the same". An address can be a NAT, a VPN, a partner office or a hosted browser used by many people.
 2. Look back. Read up to 7 days before the window end for that subject only, with a filter on its verified identifier. This lookback is for verifying a named candidate. Never use it to search for new candidates, and never count it as coverage. It does not move the checkpoint. State its bounds in the finding.
 3. Compare with the subject's own history and with the population: has this account used this network, country or client before, how many other subjects show the same behaviour in the week, and what is the usual daily count and rate.
 4. Try to disprove it. Write the most likely ordinary explanation and run one read that would show it: the owner active on the account minutes before or during the events, the same action cancelled or repeated by the owner, a shared address, a known integration, a browser on a VPN. Say which read you ran and what it showed.
-5. Check every link you rely on. Two events belong to the same account only when the account identifier is the same. The same network, country, user agent or product flow is not a link. A fingerprint or address shared by many subjects in the week is not a link either.
+5. Check every link you rely on. Two events belong to the same account only when the account identifier is the same. The same network, country, user agent or product flow is not a link. A fingerprint or address shared by many subjects in the week is not a link either. The signature attribution of section 6 is about anonymous traffic and never merges two accounts: verify it by showing that the signature was absent or rare in the lookback, and that its operations are not the product's own client.
 
 Then set severity from the evidence:
 
