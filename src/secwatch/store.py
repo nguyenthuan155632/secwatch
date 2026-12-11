@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS leads (
     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL,
     first INTEGER NOT NULL, last INTEGER NOT NULL, observed REAL NOT NULL, usual REAL NOT NULL, score REAL NOT NULL,
     UNIQUE (scope, kind, source, key, first));
+CREATE TABLE IF NOT EXISTS dismissed (
+    scope TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (scope, start, end));
 CREATE TABLE IF NOT EXISTS labels (
     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL,
     verdict TEXT NOT NULL, note TEXT NOT NULL);
@@ -295,18 +297,45 @@ def verdicts(config, now, days=30):
 def gaps(config, since):
     """Intervals after `since` that no published report reviewed, oldest first, as (start, end) datetimes.
 
-    A report covers its window up to `reviewed_through`. Time before the first report is not a gap.
+    A report covers its window up to `reviewed_through`. Time before the first report is not a gap,
+    and neither is time the operator dismissed.
     """
     with closing(connect(config)) as database:
-        covered = [(parse_utc(start), parse_utc(through)) for start, through in database.execute(
-            "SELECT window_start, reviewed_through FROM runs WHERE scope=? AND reviewed_through>window_start "
-            "ORDER BY window_start", (config.scope,))]
+        covered = sorted((parse_utc(start), parse_utc(through)) for start, through in database.execute(
+            "SELECT window_start, reviewed_through FROM runs WHERE scope=:scope AND reviewed_through>window_start "
+            "UNION ALL SELECT start, end FROM dismissed WHERE scope=:scope", {"scope": config.scope}))
     found, reached = [], None
     for start, through in covered:
         if reached is not None and start > reached and start > since:
             found.append((max(reached, since), start))
         reached = through if reached is None else max(reached, through)
     return found
+
+
+EPOCH = parse_utc("2000-01-01T00:00:00Z")
+
+
+def dismiss(config, before, now):
+    """Accept every gap, or part of one, that lies before `before` as never reviewed. Return those intervals."""
+    accepted = [(start, min(end, before)) for start, end in gaps(config, EPOCH) if start < before]
+    with closing(connect(config)) as database, database:
+        database.executemany("INSERT OR IGNORE INTO dismissed VALUES (?, ?, ?, ?)", [
+            (config.scope, start.strftime(UTC_FORMAT), end.strftime(UTC_FORMAT), now.strftime(UTC_FORMAT))
+            for start, end in accepted])
+    return accepted
+
+
+def dismissed(config):
+    """Dismissed intervals, oldest first, as (start, end) datetimes."""
+    with closing(connect(config)) as database:
+        return [(parse_utc(start), parse_utc(end)) for start, end in database.execute(
+            "SELECT start, end FROM dismissed WHERE scope=? ORDER BY start", (config.scope,))]
+
+
+def restore(config):
+    """Forget every dismissal. Return how many there were."""
+    with closing(connect(config)) as database, database:
+        return database.execute("DELETE FROM dismissed WHERE scope=?", (config.scope,)).rowcount
 
 
 def tainted(config, query):

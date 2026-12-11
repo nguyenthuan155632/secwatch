@@ -142,7 +142,7 @@ def render(config, now, days=7):
 <section class="card"><h2>Incident changes</h2>{_table(("When", "Reference", "Change", "Detail"), change_rows, "No incident changed.")}</section>
 <section class="card"><h2>Leads</h2>{_table(("Id", "Kind", "Query or rule", "From", "Observed", "Usual", "Score", "Key"), lead_rows, "No leads. They appear once collection is on and has a few hours of history.")}</section>
 <section class="card"><h2>Unreviewed time</h2>{_table(("Interval", "Minutes"), gap_rows, "No gap.")}
-{'<p class="muted" style="margin-top:10px">Review the oldest one with <code>secwatch scan --backfill</code>.</p>' if gaps else ''}</section>
+{'<p class="muted" style="margin-top:10px">Review the most recent one with <code>secwatch scan --backfill</code>. Accept old ones as not reviewed with <code>secwatch gaps --dismiss --before DATE</code>.</p>' if gaps else ''}</section>
 <section><h2>Earlier scans</h2>{''.join(sections[1:]) or '<p class="muted">None in this period.</p>'}</section>
 </main></body></html>
 """
