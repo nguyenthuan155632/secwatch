@@ -29,7 +29,7 @@ def datadog_call(tool="analyze_datadog_logs", server="datadog", result="success"
 
 
 def claude_stream(*calls, servers=(("datadog", "connected"),), tools=("Read", "Grep", "Glob", "Write"),
-                  datadog=("analyze_datadog_logs", "search_datadog_logs", "execute_code"), finished=True):
+                  datadog=("analyze_datadog_logs", "search_datadog_logs", "execute_code"), finished=True, contents=()):
     """A Claude CLI stream-json session. Each call is (tool name, input, error flag)."""
     lines = [{"type": "system", "subtype": "init", "tools": [*tools, *(f"mcp__datadog__{tool}" for tool in datadog)],
               "mcp_servers": [{"name": name, "status": status} for name, status in servers]}]
@@ -37,10 +37,21 @@ def claude_stream(*calls, servers=(("datadog", "connected"),), tools=("Read", "G
         lines.append({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": f"toolu_{number}", "name": name, "input": args}]}})
         lines.append({"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": f"toolu_{number}", "content": "…", **({"is_error": True} if error else {})}]}})
+            {"type": "tool_result", "tool_use_id": f"toolu_{number}",
+             "content": [{"type": "text", "text": contents[number]}] if number < len(contents) else "…",
+             **({"is_error": True} if error else {})}]}})
     if finished:
         lines.append({"type": "result", "subtype": "success", "is_error": False, "permission_denials": []})
     return "\n".join(json.dumps(line) for line in lines)
+
+
+def tsv(rows, query, shown=None):
+    """A Datadog `analyze_datadog_logs` result for rows of (bucket, key..., count)."""
+    columns = [name.strip('"') for name in query.split(" AS bucket, ", 1)[1].split(", count(*)", 1)[0].split(", ")]
+    lines = ["\t".join(["bucket", *columns, "n"])] + ["\t".join([f"{float(row[0]):.7e}", *map(str, row[1:])]) for row in rows]
+    return (f"<METADATA>\n  <displayed_columns>{len(columns) + 2}</displayed_columns>\n  <displayed_rows>"
+            f"{len(rows) if shown is None else shown}</displayed_rows>\n  <total_rows>{len(rows)}</total_rows>\n</METADATA>\n"
+            "<TSV_DATA>\n" + "\n".join(lines) + "\n</TSV_DATA>")
 
 
 class ScanTestCase(unittest.TestCase):
@@ -65,6 +76,8 @@ class ScanTestCase(unittest.TestCase):
         self.mcp_list = MCP_LIST
         self.agent_error = None
         self.extra_calls = []
+        self.counts = lambda arguments, bucket: {}  # Collection run: {key tuple: count} for one bucket of one call.
+        self.leads_seen = None
         self.body = ("## Time\n\nWindow.\n\n## Summary\n\nOne recurring finding.\n\n## Coverage\n\nAll areas.\n\n"
                      "## Findings\n\nNone new.\n\n## Watchlist\n\nDetails.\n")
 
@@ -86,8 +99,12 @@ class ScanTestCase(unittest.TestCase):
         claude = command[0] == str(self.config.claude)
         if claude and command[-1] == gate.PROBE:
             return claude_stream()
+        if "COLLECTION_CALLS" in command[-1]:
+            return self.collection(json.loads(command[-1].split("COLLECTION_CALLS\n", 1)[1]))
         if self.agent_error:
             raise self.agent_error
+        leads = Path(cwd) / gate.LEADS
+        self.leads_seen = leads.read_text() if leads.exists() else None
         inputs = dict(re.findall(r"^(\w+): (.+)$", command[-1], re.M))
         start, end = inputs["window_start_utc"], inputs["window_end_utc"]
         self.windows.append((start, end, inputs["previous_report"]))
@@ -104,6 +121,18 @@ class ScanTestCase(unittest.TestCase):
             return claude_stream(("mcp__datadog__analyze_datadog_logs", {"sql_query": "…"}, False),
                                  ("Write", {"file_path": draft, "content": "…"}, False), *self.extra_calls)
         return "\n".join([datadog_call(), tool_call("editToolCall", {"path": draft}), *self.extra_calls])
+
+    def collection(self, calls):
+        """A Cursor stream that answers every planned collection call from `self.counts`."""
+        events = []
+        for arguments in calls:
+            first, last = (int(parse_utc(arguments[name]).timestamp()) for name in ("from", "to"))
+            rows = [(bucket, *key, count) for bucket in range(first, last, 300)
+                    for key, count in self.counts(arguments, bucket).items()]
+            events.append(json.dumps({"type": "tool_call", "subtype": "completed", "tool_call": {"mcpToolCall": {
+                "args": {"serverIdentifier": "datadog", "toolName": "analyze_datadog_logs", "args": arguments},
+                "result": {"success": {"content": [{"text": {"text": tsv(rows, arguments["sql_query"])}}]}}}}}))
+        return "\n".join(events)
 
     def investigate_at(self, clock):
         from secwatch import scanner

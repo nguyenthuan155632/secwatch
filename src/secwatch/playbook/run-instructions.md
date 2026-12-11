@@ -1,7 +1,7 @@
 Run playbook/playbook.md once for the window in the run inputs at the end of this message.
 
-This workspace contains only what the run needs: playbook/ and, when previous_report is not none,
-previous-report.md. Read nothing else.
+This workspace contains only what the run needs: playbook/ and, when the run inputs name them,
+previous-report.md, operator-verdicts.md and leads.md. Read nothing else.
 
 Use only the datadog MCP server and only its read tools, scoped to env:production and the assigned
 window (plus the bounded verification lookback of playbook section 7). Shell, web fetch, other MCP servers and Datadog write or execution tools are blocked, and the

@@ -19,11 +19,13 @@ Telemetry comes from one source: the `datadog` MCP server and its read tools. Sh
 
 ## 2. Privacy
 
-Keep these out of the report: keys, passwords, tokens, cookies, session IDs, authentication headers, request bodies, sensitive query strings, emails, raw user or account IDs, and ordinary client IPs. Describe raw log content instead of quoting it. Include an attack-source IP in the detailed report only when trusted attribution and attack behavior are both corroborated. The runner removes IPs from the Slack preview and refuses to publish a report that contains credentials, emails or raw IDs.
+Keep these out of the report: keys, passwords, tokens, cookies, session IDs, authentication headers, request bodies, sensitive query strings, emails, raw user or account IDs, and ordinary client IPs. Describe raw log content instead of quoting it. Include an attack-source IP in the detailed report only when trusted attribution and attack behavior are both corroborated. The runner removes IPs from the Slack preview, and replaces credentials, emails and raw IDs it finds in a report with a placeholder before publishing.
+
+The one exception is the `## Private identifiers` section of section 9. Operators act on accounts, so they need the raw user and account IDs behind a finding. Write them there and nowhere else. The runner takes that section out of the draft before it publishes anything, and keeps the lines in a local store that only the operator can read.
 
 ## 3. Inputs and order of work
 
-The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes`, `adaptive_experiment` (`allowed` or `skip`), `unreviewed_gap` (`none`, or a UTC interval `start/end`) and `service_scope` (`all`, or service name patterns separated by spaces, with `*` as a wildcard). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
+The run inputs are `window_start_utc`, `window_end_utc`, `previous_report` (`previous-report.md` or `none`), `draft_path`, `time_budget_minutes`, `adaptive_experiment` (`allowed` or `skip`), `unreviewed_gap` (`none`, or a UTC interval `start/end`), `service_scope` (`all`, or service name patterns separated by spaces, with `*` as a wildcard) `operator_verdicts` (`operator-verdicts.md` or `none`) and `leads` (`leads.md` or `none`). The runner stops the run at the time budget and discards an unfinished draft, so have the report written well before it. Timestamps are UTC seconds (`YYYY-MM-DDTHH:MM:SSZ`), and start comes before end. If an input is malformed or contradicts the previous report header, stop before querying and say why. Do not substitute another window.
 
 When `unreviewed_gap` is an interval, the runner skipped it because the checkpoint was too old to review in one run. The window then starts after the previous report's checkpoint, and that is not a contradiction. Do not query the gap. Name it under Outstanding coverage as never reviewed, and say in Blind spots of the Plain summary that it was skipped.
 
@@ -40,10 +42,11 @@ Work in this order:
 
 1. In the first round, in parallel: confirm Datadog access with a production-scoped count for the window (keep it as part of the inventory), and load the `datadog/logs` and `datadog/ddsql` skills directly by name. Skip skill listing and searching unless a load fails. Whether a Signals reader exists is visible in the tool list, so no skill lookup is needed for it.
 2. Discover current production services and sources.
-3. Complete the five independent core checks in section 6.
-4. Verify credible candidates as section 7 requires, and correlate material findings across areas.
-5. Write the report.
-6. When `adaptive_experiment` is `allowed`, spend any remaining time on at most one adaptive experiment. When it is `skip`, run none and write `none` for the experiment in Method state.
+3. When `leads` names a file, read it and [runbook-leads.md](runbook-leads.md), and work through the leads as the runbook says. The runner computed them from fixed counts against each key's own history, so they show where the numbers moved in this window. They come from the runner and rank with the run inputs. A lead is never a finding, and it never replaces a core check.
+4. Complete the five independent core checks in section 6.
+5. Verify credible candidates as section 7 requires, and correlate material findings across areas.
+6. Write the report.
+7. When `adaptive_experiment` is `allowed`, spend any remaining time on at most one adaptive experiment. When it is `skip`, run none and write `none` for the experiment in Method state.
 
 Speed matters: every round costs time, whatever it contains. Plan each step's queries together and send all independent reads of that step as parallel tool calls in one turn, for example the five core passes of a slice, or the same pass across slices. Go sequential only when a query depends on an earlier result. Prefer one grouped aggregation (by service, source, outcome and time bucket) over several narrow ones. Write the report in one write, not in pieces.
 
@@ -67,7 +70,7 @@ Cover the window oldest first in contiguous slices of at most 30 minutes. A slic
 
 `reviewed_through_utc` is the end of the last contiguously reviewed interval. It stops at the start of the first unresolved required slice, even when later slices were reviewed. Report later slices separately under Outstanding coverage. A failed query, a missing expected audit feed or an unfinished required check leaves its slice outstanding. Known material ingestion delay also leaves the slice outstanding.
 
-Compare against the previous report descriptively. Without a comparable baseline, statistical abnormality is undetermined. Direct evidence of a scope violation still establishes abnormal behavior. Never add distinct counts from separate windows as if the populations do not overlap.
+Compare against the previous report descriptively. Without a comparable baseline, statistical abnormality is undetermined. A lead of kind `spike` or `sustained` is such a baseline for its key, and only for it. Direct evidence of a scope violation still establishes abnormal behavior. Never add distinct counts from separate windows as if the populations do not overlap.
 
 ## 6. Independent detection passes
 
@@ -151,6 +154,14 @@ Test plausible explanations such as retries, session expiry, scheduled jobs and 
 - Seven days after its last new evidence, write it once more as `expired unresolved` and drop it from the next report. It is not resolved, and a later event on the same subject opens it again as a finding that names the earlier reference.
 - Each Watchlist line of such an item carries its last-new-evidence time, so the next run can apply these limits without guessing. When the previous report gives no such time, use the item's last observed time.
 
+**Operator verdicts.** When `operator_verdicts` names a file, it lists what the operator decided about earlier findings, one line per reference: `reference | verdict | decided (UTC) | note`. It comes from the runner, so it ranks with the run inputs, above the previous report.
+
+- `benign`: the operator checked it and it is ordinary. Do not report it again as a finding while the behaviour is the same. Count it in Coverage. Report it again, naming the verdict, when the evidence is of a different kind or scale than at the time of the verdict: a new operation, a new outcome, an effect, or a clearly larger volume.
+- `attack`: confirmed by the operator. Keep the reference, treat the subject as verified, and put any new event of the same subject first.
+- `unsure`: no decision yet. Verify it as usual.
+
+Reuse a reference exactly as the previous report and the verdict file write it. The runner tracks an incident by its reference, and a reworded reference starts a new incident.
+
 The site notes may give one item a different reminder window. They may not make a reminder permanent. A medium or high entry carried from a report that did not verify it is verified now, with the lookback, or lowered to low and unverified. Evidence from the lookback that explains an entry as ordinary is positive evidence and closes it; say so in one Watchlist line, then drop it in the next report.
 
 ## 8. Adaptive improvement
@@ -197,11 +208,12 @@ Sections, in order. The runner rejects a report without `## Summary`, `## Covera
 | Plain summary | Slack thread reply for readers who are not security specialists. Follow the Plain summary style below. |
 | Coverage issue | Partial or unavailable only. One short paragraph naming the sources and the concrete limitation. Keep telemetry gaps distinct from findings. |
 | Telemetry health | Inventory, material changes and ingestion assessment. |
-| Coverage | Area, source, interval, state and limits, with denominators kept for later comparison. |
-| Findings | Evidence-backed classifications and follow-ups. Routine counts belong in Coverage. Start each finding with a heading in exactly this form: `### <reference> — <new\|recurring\|escalating>, <low\|medium\|high>, <verified\|unverified>`. The runner reads these headings to decide what Slack shows. |
+| Coverage | Area, source, interval, state and limits, with denominators kept for later comparison. When the run had leads, one line per lead with its outcome, as the leads runbook says. |
+| Findings | Evidence-backed classifications and follow-ups. Routine counts belong in Coverage. Start each finding with a heading in exactly this form: `### <reference> — <new\|recurring\|escalating>, <low\|medium\|high>, <verified\|unverified>`. The reference is lowercase letters, digits and hyphens. Add `(no new evidence)` after it when the window holds no new event of the subject, and `(closed)` when this report closes it. The runner reads these headings to decide what Slack shows and to track each incident across reports. |
 | Watchlist | Active observations and unresolved items that require operator review. |
 | Outstanding coverage | Unresolved intervals, security effect, next action, and reviewed intervals beyond the checkpoint. |
 | Method state | Experiment state, comparison evidence and proposed rule changes, or `none`. |
+| Private identifiers | Last section, and only when you have identifiers. The raw user, account or staff IDs behind each finding, one per line, in exactly this form: `- <reference> \| <id system> \| <value>`. The reference is the one in the finding heading. The id system is a short lowercase name for where the ID is valid, such as `core-account-id` or `storefront-user-id`. For every finding with an authenticated actor or a targeted account, look the IDs up in the audit log or the traces, even when the finding came from edge logs that carry none, and list at most 50 per finding, the most active first. When a finding has none, say why in the finding: not signed in, the service logs no ID, or not sampled. The runner removes this section before publishing. |
 
 ### Plain summary style
 

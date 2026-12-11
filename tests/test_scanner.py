@@ -221,7 +221,7 @@ class IsolationTest(ScanTestCase):
         self.investigate_at("12:30")
         staged = self.config.workspace / "playbook"
         self.assertEqual(sorted(path.name for path in staged.iterdir()),
-                         ["adaptive-rules.md", "datadog-queries.md", "playbook.md", "run-instructions.md"])
+                         ["adaptive-rules.md", "datadog-queries.md", "playbook.md", "run-instructions.md", "runbook-leads.md"])
         self.assertEqual((staged / "datadog-queries.md").read_text(), "site query notes\n")
         self.assertEqual((staged / "playbook.md").read_text(), (scanner.PLAYBOOK / "playbook.md").read_text())
         self.assertEqual((staged / "adaptive-rules.md").read_text(),
@@ -288,12 +288,14 @@ class GateEnforcementTest(ScanTestCase):
         self.assertIn("*Gate*\nBlocked 2 tool call(s) outside the Datadog read gate (sentry:whoami, shell)",
                       self.slack_text())
 
-    def test_report_with_private_data_is_not_published(self):
-        self.body += "\n## Notes\n\nThe actor used admin@example.com.\n"
-        with self.assertRaisesRegex(ValueError, "an email address"):
-            self.investigate_at("12:30")
-        self.assertFalse(self.published())
-        self.assertNotIn("admin@example.com", self.slack_text())
+    def test_private_data_is_removed_and_the_rest_is_published(self):
+        self.body += "\n## Notes\n\nThe actor used admin@example.com with user_id: 48213.\n"
+        self.investigate_at("12:30")
+        report = (self.reports / self.published()[0]).read_text()
+        self.assertIn("The actor used [removed] with [removed].", report)
+        self.assertNotIn("admin@example.com", report + self.slack_text())
+        self.assertIn("*Privacy*\nThe runner removed values a report must not hold "
+                      "(1 × email address, 1 × raw user or account ID)", self.slack_text())
 
     def test_report_echoing_the_slack_token_is_not_published(self):
         self.body += "\nxoxb-test-token-000000\n"

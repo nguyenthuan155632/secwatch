@@ -25,4 +25,4 @@ version = { attr = "secwatch.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-secwatch = ["playbook/*.md"]
+secwatch = ["playbook/*.md", "playbook/*.json"]

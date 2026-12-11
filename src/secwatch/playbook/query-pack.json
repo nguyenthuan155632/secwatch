@@ -1,0 +1,7 @@
+[
+  {"id": "logs-by-service-status", "filter": "env:production", "keys": ["service", "status"], "min": 50},
+  {"id": "http-by-service-code", "filter": "env:production @http.status_code:*", "keys": ["service", "@http.status_code"],
+   "extra_columns": [{"name": "@http.status_code", "type": "varchar"}], "min": 30},
+  {"id": "service-source", "filter": "env:production", "keys": ["service", "source"],
+   "extra_columns": [{"name": "source", "type": "varchar"}], "kind": "novel", "min": 20}
+]
