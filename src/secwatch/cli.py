@@ -3,7 +3,7 @@
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
           | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | resolve REFERENCE
-          | scan --backfill | gaps [--days N] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open]
+          | scan --backfill [--since DATE] | gaps [--days N] [--dismiss --before DATE | --restore] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude] [--no-slack]
 """
@@ -94,16 +94,36 @@ def resolve(config, reference):
         print(f"  {at}  verdict {verdict}" + (f": {note}" if note else ""))
 
 
-def show_gaps(config, days):
+def moment(text):
+    """A date, or a date and time, in JST. Returns UTC."""
+    for form in ("%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, form).replace(tzinfo=JST).astimezone(UTC)
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError(f"`{text}` is not a JST date such as 2026-11-28 or 2026-11-28T14:30")
+
+
+def show_gaps(config, days, dismiss=False, before=None, restore=False):
     store.sync(config)
-    gaps = store.gaps(config, datetime.now(UTC) - timedelta(days=days))
+    now = datetime.now(UTC)
+    if restore:
+        print(f"{store.restore(config)} dismissed interval(s) restored.\n")
+    if dismiss:
+        accepted = store.dismiss(config, before, now)
+        for start, end in accepted:
+            print(f"dismissed  {jst_range(start, end)}  ({int((end - start).total_seconds() // 60)} min)")
+        print(f"{len(accepted)} interval(s) dismissed. They were not reviewed; `secwatch gaps --restore` lists them again.\n")
+    gaps, hidden = store.gaps(config, now - timedelta(days=days)), len(store.dismissed(config))
+    note = f" {hidden} dismissed interval(s) are not listed." if hidden else ""
     if not gaps:
-        print(f"No unreviewed gap in the last {days} days.")
+        print(f"No unreviewed gap in the last {days} days.{note}")
         return
     for start, end in gaps:
         print(f"{jst_range(start, end)}  ({int((end - start).total_seconds() // 60)} min)")
-    print(f"\n{len(gaps)} gap(s). `secwatch scan --backfill` reviews the oldest one from the last "
-          f"{scanner.BACKFILL_DAYS} days, up to `max_window_hours` at a time.")
+    print(f"\n{len(gaps)} gap(s).{note} `secwatch scan --backfill` reviews the most recent one of the last "
+          f"{scanner.BACKFILL_DAYS} days first, up to `max_window_hours` at a time; `--since DATE` sets how far back.\n"
+          "`secwatch gaps --dismiss --before DATE` accepts older ones as not reviewed.")
 
 
 def show_leads(config, days):
@@ -177,7 +197,13 @@ def main(argv=None):
                         help="scan, doctor, schedule install: post nothing to Slack, not even failures. "
                              "Read results with `secwatch show`")
     parser.add_argument("--backfill", action="store_true",
-                        help="scan: review the oldest time an earlier scan skipped, without moving the checkpoint")
+                        help="scan: review the most recent time an earlier scan skipped, without moving the checkpoint")
+    parser.add_argument("--since", type=moment, metavar="DATE",
+                        help="scan --backfill: backfill only gaps after this JST date or time (default: 7 days back)")
+    parser.add_argument("--dismiss", action="store_true",
+                        help="gaps: accept the gaps before --before as not reviewed, so they are no longer listed")
+    parser.add_argument("--before", type=moment, metavar="DATE", help="gaps --dismiss: the JST date or time to dismiss up to")
+    parser.add_argument("--restore", action="store_true", help="gaps: list every dismissed gap again")
     parser.add_argument("--report", metavar="FILE", help="eval: judge this report file and run no agent")
     parser.add_argument("verdict", nargs="?", choices=store.VERDICTS, help="triage: your verdict on the incident")
     parser.add_argument("--note", default="", help="triage: one line on why, shown to the agent in later scans")
@@ -209,6 +235,12 @@ def main(argv=None):
         parser.error("--all applies only to incidents")
     if args.backfill and (args.command != "scan" or args.service):
         parser.error("--backfill applies only to a scan of everything")
+    if args.since and not args.backfill:
+        parser.error("--since applies only to scan --backfill")
+    if (args.dismiss or args.restore) and args.command != "gaps":
+        parser.error("--dismiss and --restore apply only to gaps")
+    if args.dismiss != bool(args.before):
+        parser.error("--dismiss and --before DATE go together")
     if args.report and args.command != "eval":
         parser.error("--report applies only to eval")
     if args.open_page and args.command != "dashboard":
@@ -222,7 +254,7 @@ def main(argv=None):
     if args.refresh and args.command != "services":
         parser.error("--refresh applies only to services")
     try:
-        config = dataclasses.replace(settings.load(), agent_kind=args.agent, slack=args.slack,
+        config = dataclasses.replace(settings.load(), agent_kind=args.agent, slack=args.slack, backfill_since=args.since,
                                      services=settings.service_patterns(args.service))
         if args.command == "proposals":
             show_proposals(config, args.days)
@@ -238,7 +270,7 @@ def main(argv=None):
         elif args.command == "show":
             scanner.show(config, args.action)
         elif args.command == "gaps":
-            show_gaps(config, args.days)
+            show_gaps(config, args.days, args.dismiss, args.before, args.restore)
         elif args.command == "leads":
             show_leads(config, args.days)
         elif args.command == "eval":

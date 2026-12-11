@@ -110,7 +110,7 @@ Limits: the collection run is one more agent run per scan. Stream formats are pa
 
 ## Backfill
 
-`max_window_hours` makes a late scan skip the oldest time. `store.gaps` derives those intervals from the windows of the published reports. `secwatch scan --backfill` reviews the oldest gap as an ordinary gated run and publishes a report named by the gap's end, which sorts before the latest report, so the checkpoint is untouched. The incident store takes history from such a report but not state.
+`max_window_hours` makes a late scan skip the oldest time. `store.gaps` derives those intervals from the windows of the published reports. `secwatch scan --backfill` reviews the most recent part of the most recent gap as an ordinary gated run and publishes a report named by that window's end, which sorts before the latest report, so the checkpoint is untouched. The incident store takes history from such a report but not state.
 
 ## Evals
 

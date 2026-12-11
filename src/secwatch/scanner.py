@@ -336,20 +336,23 @@ def investigate(config, end):
 
 
 def backfill(config, now):
-    """Review the oldest time that an earlier scan skipped, as a report of its own.
+    """Review the most recent time that an earlier scan skipped, as a report of its own.
 
+    Recent time goes first: an actor from today may still be active, and old logs matter less each day.
     The report is named by its window end, which lies before the latest report, so the coverage
     checkpoint does not move.
     """
     reports = private_dir(config.reports)
     store.sync(config)
-    gaps = store.gaps(config, now - timedelta(days=BACKFILL_DAYS))
+    since = config.backfill_since or now - timedelta(days=BACKFILL_DAYS)
+    scope = f"since {since.astimezone(JST):%Y-%m-%d %H:%M} JST" if config.backfill_since else f"in the last {BACKFILL_DAYS} days"
+    gaps = store.gaps(config, since)
     if not gaps:
-        print(f"No unreviewed gap in the last {BACKFILL_DAYS} days")
+        print(f"No unreviewed gap {scope}")
         return
-    start, end = gaps[0]
+    start, end = gaps[-1]
     if config.max_window:
-        end = min(end, start + timedelta(seconds=config.max_window))
+        start = max(start, end - timedelta(seconds=config.max_window))
     target = report_path(reports, end)
     previous = max((path for path in reports.glob("*.md") if REPORT_NAME.fullmatch(path.name) and path.name < target.name),
                    key=lambda path: path.name, default=None)
@@ -360,8 +363,9 @@ def backfill(config, now):
         failed(config, start, end, error, "backfill", "Unchanged. Run `secwatch scan --backfill` again to retry.")
         raise
     finish(config, found, target, start, end, title="_Backfill of time an earlier scan skipped._\n")
-    left = store.gaps(config, now - timedelta(days=BACKFILL_DAYS))
-    print(f"{len(left)} gap(s) left" + (": run `secwatch scan --backfill` again" if left else ""))
+    left = store.gaps(config, since)
+    minutes = int(sum((end - start).total_seconds() for start, end in left) // 60)
+    print(f"{len(left)} gap(s) left {scope}" + (f", {minutes} min: run the same command again" if left else ""))
 
 
 def evaluate(config, case):

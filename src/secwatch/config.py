@@ -49,6 +49,7 @@ class Config:
     max_window: int = 0  # Longest window in seconds. Older time is skipped and reported. 0 means no limit.
     datadog_mcp_url: str = DEFAULT_DATADOG_MCP_URL  # Claude CLI only. Cursor reads its own ~/.cursor/mcp.json.
     services: tuple = ()  # Service name patterns from `--service`. Empty means every production service.
+    backfill_since: object = None  # From `scan --backfill --since`: the earliest time to backfill. None means 7 days back.
     slack: bool = True  # False with `--no-slack`: nothing is posted, and `secwatch show` prints the result instead.
     collect: bool = False  # Run the query pack before each scan and give the agent the leads it produces.
     collect_model: str = ""  # Model for the collection run. Empty means the scan's own model.

@@ -4,7 +4,7 @@ import dataclasses
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from secwatch import cli, collect, detect, evals, gate, scanner, store
@@ -208,6 +208,7 @@ class BackfillTest(ScanTestCase):
         with patch("secwatch.cli.settings.load", return_value=self.config), patch("secwatch.cli.datetime") as clock, \
                 patch("secwatch.scanner.datetime") as scan_clock, redirect_stdout(io.StringIO()) as output:
             clock.now.return_value = scan_clock.now.return_value = now
+            clock.strptime = datetime.strptime
             cli.main(list(argv))
         return output.getvalue()
 
@@ -218,19 +219,45 @@ class BackfillTest(ScanTestCase):
         self.assertIn("2026-11-28 21:30:00 - 2026-11-29 03:00:00 JST  (330 min)", self.run_cli("gaps"))
         latest = scanner.latest_report(self.reports).name
         output = self.run_cli("scan", "--backfill")
-        self.assertEqual(self.windows[-1], ("2026-11-28T12:30:00Z", "2026-11-28T14:30:00Z", "previous-report.md"))
+        self.assertEqual(self.windows[-1], ("2026-11-28T16:00:00Z", "2026-11-28T18:00:00Z", "previous-report.md"))
         self.assertEqual((self.config.workspace / "previous-report.md").read_text(),
                          (self.reports / self.published()[0]).read_text())
-        self.assertIn("1 gap(s) left", output)
+        self.assertIn("1 gap(s) left in the last 7 days, 210 min: run the same command again", output)
         self.assertIn("_Backfill of time an earlier scan skipped._", self.slack_text())
         self.assertEqual(scanner.latest_report(self.reports).name, latest)
         self.run_cli("scan", "--backfill")
         self.run_cli("scan", "--backfill")
-        self.assertEqual(self.windows[-1][:2], ("2026-11-28T16:30:00Z", "2026-11-28T18:00:00Z"))
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T12:30:00Z", "2026-11-28T14:00:00Z"))
         self.assertIn("No unreviewed gap", self.run_cli("gaps"))
         self.assertIn("No unreviewed gap", self.run_cli("scan", "--backfill"))
         self.investigate_at("20:30")
         self.assertEqual(self.windows[-1][:2], ("2026-11-28T20:00:00Z", "2026-11-28T20:30:00Z"))
+
+    def test_since_limits_the_backfill_and_old_gaps_can_be_dismissed_and_restored(self):
+        self.investigate_at("06:00")
+        self.investigate_at("12:30")  # 06:00 to 10:30 is skipped.
+        self.investigate_at("20:00")  # 12:30 to 18:00 is skipped.
+        self.assertIn("2 gap(s).", self.run_cli("gaps"))
+        self.assertIn("No unreviewed gap since 2026-11-29 03:00 JST", self.run_cli("scan", "--backfill", "--since", "2026-11-29T03:00"))
+        output = self.run_cli("scan", "--backfill", "--since", "2026-11-29T01:00")  # 16:00 UTC, inside the newer gap.
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T16:00:00Z", "2026-11-28T18:00:00Z"))
+        self.assertIn("0 gap(s) left since 2026-11-29 01:00 JST", output)
+        output = self.run_cli("gaps", "--dismiss", "--before", "2026-11-28T23:00")  # 14:00 UTC.
+        self.assertIn("dismissed  2026-11-28 15:00:00 - 19:30:00 JST  (270 min)", output)
+        self.assertIn("dismissed  2026-11-28 21:30:00 - 23:00:00 JST  (90 min)", output)
+        self.assertIn("2 interval(s) dismissed.", output)
+        self.assertIn("2026-11-28 23:00:00 - 2026-11-29 01:00:00 JST  (120 min)\n\n1 gap(s). 2 dismissed interval(s) are not listed.", output)
+        self.run_cli("scan", "--backfill")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T14:00:00Z", "2026-11-28T16:00:00Z"))
+        self.assertIn("No unreviewed gap in the last 14 days. 2 dismissed interval(s) are not listed.", self.run_cli("gaps"))
+        self.assertIn("No unreviewed gap", self.run_cli("scan", "--backfill"))
+        output = self.run_cli("gaps", "--restore")
+        self.assertIn("2 dismissed interval(s) restored.", output)
+        self.assertIn("2 gap(s).", output)
+        for argv in (("gaps", "--dismiss"), ("gaps", "--before", "2026-11-28"), ("scan", "--since", "2026-11-28"),
+                     ("incidents", "--restore"), ("gaps", "--dismiss", "--before", "yesterday")):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                self.run_cli(*argv)
 
     def test_backfilled_report_adds_history_but_not_state(self):
         self.body = self.body.replace("None new.", "### accounts-spray — new, medium, verified\n\nEvidence.")
