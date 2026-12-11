@@ -80,38 +80,67 @@ class DashboardTest(ScanTestCase):
 
     def test_page_is_rebuilt_after_each_scan_and_escapes_report_text(self):
         self.body = self.body.replace("None new.", "### accounts-spray — new, medium, verified\n\n"
-                                      "Agent string `<script>alert(1)</script>` <img src=x onerror=1>.") + PLAIN
+                                      "Agent string `<script>alert(1)</script>` <img src=x onerror=1>.") + (
+            "\n## Plain summary\n\n**Nothing got through. The scraper <b>stayed</b> away.**\n"
+            "_2026-11-28 20:30 – 21:30 JST · full scan_\n\n"
+            "**Other issues (not security)**\n- **Email** — 12 deferrals. _Check the queue._\n- `storefront` ran as usual.\n\n"
+            "**Everything else looked normal**\nLogins: 337 passwords accepted, all local. Payments: nothing unusual.\n\n"
+            "**Blind spots**\n- Traces are sampled.\n\n**Still watching**\nOne account.\n")
         self.investigate_at("12:30")
         page = dashboard.path(self.config)
         html = page.read_text()
         self.assertEqual(page.stat().st_mode & 0o777, 0o600)
         self.assertIn("default-src 'none'; style-src 'unsafe-inline'", html)
-        self.assertNotIn("<script", html)
-        self.assertNotIn("<img", html)
+        for tag in ("<script", "<img", "<link", "<b>stayed", "http:", "https:", "url("):
+            self.assertNotIn(tag, html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
-        self.assertIn('<code>accounts-spray</code></td><td><span class="chip medium">medium</span></td><td>verified', html)
-        self.assertIn("<td>opened</td><td>medium</td>", html)
-        self.assertIn("<strong>Nothing needs attention.</strong>", html)
-        self.assertIn("2026-11-28 20:30:00 - 21:30:00 JST<span>complete</span>", html)
-        self.assertEqual(html.count("<details open>"), 1)
-        self.assertNotIn("low-priority", html)
+        for text in (
+                '<span class="badge warn">1 verified finding with new evidence</span>',
+                '<span class="eyebrow">Latest scan · 20:30 – 21:30 JST · full scan</span>',
+                "<h1>Nothing got through.</h1>", '<p class="soft">The scraper &lt;b&gt;stayed&lt;/b&gt; away.</p>',
+                '<div class="eyebrow">Logins</div><b>337</b><div class="sub">passwords accepted, all local.</div>',
+                '<div class="eyebrow">Payments</div><div class="sub">nothing unusual.</div>',
+                "<b><strong>Email</strong></b><span>12 deferrals. <em>Check the queue.</em></span>",
+                '<span style="margin:0"><code>storefront</code> ran as usual.</span>',
+                "<li>Traces are sampled.</li>", '<p class="prose">One account.</p>',
+                '<code>accounts-spray</code></div></td><td><span class="chip medium">Medium</span>', "Verified</span>",
+                '<i class="medium"></i><div><code>accounts-spray</code><span class="sub">Opened · medium</span>',
+                '<label for="tab-main">Med / High · 1</label><label for="tab-low">Low · 0</label>',
+                "1 scan · ", "<span>20:30 – 21:30 JST</span>", "No open low-priority incident.", "Collection is off"):
+            self.assertIn(text, html)
+        self.assertEqual(html.count('<details class="scan" open>'), 1)
         self.body = self.body.replace("new, medium, verified", "recurring, high, verified").replace(
             "\n## Watchlist", "\n### storefront-timeouts — new, low, unverified\n\nTwo timeouts.\n\n## Watchlist")
         self.investigate_at("13:30")
-        self.assertIn('<span class="chip high">high</span>', page.read_text())
-        self.assertIn("<td>escalated</td><td>medium to high</td>", page.read_text())
-        self.assertIn("<details><summary>1 low-priority</summary>", page.read_text())
-        self.assertIn("<h2>Earlier scans</h2><details><summary>2026-11-28 20:30:00", page.read_text())
+        html = page.read_text()
+        for text in ('<span class="chip high">High</span>', "Escalated · medium to high", "Low · 1</label>",
+                     '<code>storefront-timeouts</code></div></td><td><span class="chip low">Low</span>', "2 scans · ",
+                     '<li><span>11/28</span><span>20:30 – 21:30</span><span class="pill">Complete</span></li>',
+                     '<div class="hbar"><span>storefront</span>', "View all 2</a>"):
+            self.assertIn(text, html)
 
     def test_command_builds_the_page_and_an_empty_one_renders(self):
         output = self.cli("dashboard")
         self.assertEqual(output.strip(), str(dashboard.path(self.config)))
         html = dashboard.render(self.config, parse_utc("2026-11-28T12:00:00Z"))
-        for text in ("No open medium or high incident.", "No report in this period.", "none yet", "No gap."):
+        for text in ("No scan yet.", "No open medium or high incident.", "No report in this period.", "No gap.",
+                     "Last scan <strong>never</strong>", "0% of the day reviewed so far"):
             self.assertIn(text, html)
         with patch("secwatch.cli.subprocess.run") as run:
             self.cli("dashboard", "--open")
         self.assertEqual(run.call_args.args[0], ["open", str(dashboard.path(self.config))])
+
+    def test_unreviewed_time_shows_on_the_timeline_and_a_partial_scan_is_flagged(self):
+        self.config = dataclasses.replace(self.config, max_window=2 * 3600)
+        self.investigate_at("06:00")
+        self.through = "2026-11-28T13:30:00Z"
+        self.investigate_at("14:00")  # 06:00 to 12:00 is skipped, and the last half hour is not reviewed.
+        html = dashboard.path(self.config).read_text()
+        for text in ('<span class="badge warn">Scan incomplete</span>', "<b class=\"\">1</b>", "360 min not yet scanned",
+                     '<div class="gaplabel" style="left:62.5%">360m · 15:00 – 21:00</div>', '<span class="seg gap" style="width:25.00%">',
+                     '<div class="gaprow first">15:00 – 21:00<b>360 min</b></div>', '<span class="pill warn">Partial</span>',
+                     '<span class="live warn">'):
+            self.assertIn(text, html)
 
     def test_page_failure_never_fails_the_scan(self):
         with patch.object(dashboard, "render", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()) as errors:
