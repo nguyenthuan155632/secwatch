@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS leads (
     UNIQUE (scope, kind, source, key, first));
 CREATE TABLE IF NOT EXISTS dismissed (
     scope TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (scope, start, end));
+CREATE TABLE IF NOT EXISTS suggestions (
+    scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (scope, reference));
 CREATE TABLE IF NOT EXISTS labels (
     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL,
     verdict TEXT NOT NULL, note TEXT NOT NULL);
@@ -256,11 +259,50 @@ def triage(config, text, verdict, note, now):
         at = now.strftime(UTC_FORMAT)
         database.execute("INSERT INTO labels (scope, reference, at, verdict, note) VALUES (?,?,?,?,?)",
                          (config.scope, reference, at, verdict, note))
+        database.execute("DELETE FROM suggestions WHERE scope=? AND reference=?", (config.scope, reference))
         if verdict == "benign":
             database.execute("UPDATE incidents SET state='closed' WHERE scope=? AND reference=?",
                              (config.scope, reference))
             _change(database, config.scope, reference, at, "operator", "closed", "benign")
     return reference
+
+
+def undecided(config, limit):
+    """Open incidents with neither an operator verdict nor a suggestion that saw their latest evidence,
+    most severe first, as (reference, severity, verified, first_seen, last_evidence, sightings)."""
+    with closing(connect(config)) as database:
+        return database.execute(
+            "SELECT reference, severity, verified, first_seen, last_evidence, sightings FROM incidents i "
+            "WHERE scope=:scope AND state='open' "
+            "AND NOT EXISTS (SELECT 1 FROM labels WHERE scope=:scope AND reference=i.reference) "
+            "AND NOT EXISTS (SELECT 1 FROM suggestions WHERE scope=:scope AND reference=i.reference AND at>=i.last_evidence) "
+            "ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, last_evidence DESC LIMIT :limit",
+            {"scope": config.scope, "limit": limit}).fetchall()
+
+
+def suggest(config, items, now):
+    """Keep suggested verdicts, as (reference, verdict, reason). A suggestion decides nothing until it is accepted."""
+    with closing(connect(config)) as database, database:
+        database.executemany("INSERT OR REPLACE INTO suggestions VALUES (?,?,?,?,?)", [
+            (config.scope, reference, now.strftime(UTC_FORMAT), verdict, " ".join(reason.split())[:300])
+            for reference, verdict, reason in items if verdict in VERDICTS])
+
+
+def suggestions(config):
+    """Suggestions for open incidents, as {reference: (verdict, reason)}."""
+    with closing(connect(config)) as database:
+        return {reference: (verdict, reason) for reference, verdict, reason in database.execute(
+            "SELECT s.reference, s.verdict, s.reason FROM suggestions s JOIN incidents i ON i.scope=s.scope AND "
+            "i.reference=s.reference WHERE s.scope=? AND i.state='open'", (config.scope,))}
+
+
+def accept(config, now, reference=None, verdict=None):
+    """Turn suggestions into verdicts: the one for `reference`, or every one with `verdict`, or all. Return them."""
+    chosen = [(name, suggested, reason) for name, (suggested, reason) in sorted(suggestions(config).items())
+              if (reference is None or name == reference) and (verdict is None or suggested == verdict)]
+    for name, suggested, reason in chosen:
+        triage(config, name, suggested, f"Suggested by a triage run and accepted: {reason}", now)
+    return chosen
 
 
 def resolve(config, text):

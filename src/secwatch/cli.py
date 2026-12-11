@@ -2,8 +2,8 @@
 
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
-          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | resolve REFERENCE
-          | scan --backfill [--since DATE] | gaps [--days N] [--dismiss --before DATE | --restore] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open]
+          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | triage --suggest | triage --accept [attack|benign|unsure] | resolve REFERENCE
+          | scan --backfill [--since DATE] | gaps [--days N] [--dismiss --before DATE | --restore] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open] [--serve]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude] [--no-slack]
 """
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from secwatch import config as settings
-from secwatch import gate, notify, proposals, scanner, schedule, services, store
+from secwatch import gate, notify, proposals, scanner, schedule, serve, services, store
 from secwatch.report import JST, UTC, jst_range
 
 
@@ -193,6 +193,12 @@ def main(argv=None):
                              "show: part of a report name, such as 2026-11-28 or 2026-11-28T2206")
     parser.add_argument("--open", action="store_true", dest="open_page",
                         help="dashboard: open the page in the default browser")
+    parser.add_argument("--serve", action="store_true",
+                        help="dashboard: serve the page on this machine with buttons to triage incidents, until Ctrl-C")
+    parser.add_argument("--suggest", action="store_true",
+                        help="triage: let the agent suggest a verdict for open incidents nobody has decided")
+    parser.add_argument("--accept", nargs="?", const="all", choices=("all", *store.VERDICTS), metavar="VERDICT",
+                        help="triage: turn suggested verdicts into verdicts: all, or only `attack`, `benign` or `unsure`")
     parser.add_argument("--no-slack", action="store_false", dest="slack",
                         help="scan, doctor, schedule install: post nothing to Slack, not even failures. "
                              "Read results with `secwatch show`")
@@ -225,9 +231,16 @@ def main(argv=None):
         parser.error("--days must be at least 1")
     if args.command == "schedule" and args.action not in SCHEDULE_ACTIONS:
         parser.error("use `schedule install|start|stop|status|remove`")
-    if args.command in ("triage", "resolve") and not args.action:
+    if (args.suggest or args.accept) and args.command != "triage":
+        parser.error("--suggest and --accept apply only to triage")
+    if args.serve and args.command != "dashboard":
+        parser.error("--serve applies only to dashboard")
+    bulk = args.suggest or args.accept
+    if bulk and (args.suggest and args.accept or args.verdict or args.note or args.action):
+        parser.error("use `triage --suggest`, or `triage --accept [attack|benign|unsure]`")
+    if args.command in ("triage", "resolve") and not args.action and not bulk:
         parser.error(f"`{args.command}` needs an incident reference (see `secwatch incidents`)")
-    if (args.command == "triage") != (args.verdict is not None):
+    if (args.command == "triage" and not bulk) != (args.verdict is not None):
         parser.error("use `triage REFERENCE attack|benign|unsure`")
     if args.note and args.command != "triage":
         parser.error("--note applies only to triage")
@@ -262,6 +275,8 @@ def main(argv=None):
             services.show(config, args.action, args.refresh)
         elif args.command == "schedule":
             manage_schedule(config, args.action, args.interval)
+        elif args.command == "dashboard" and args.serve:
+            serve.run(config, args.open_page)
         elif args.command == "dashboard":
             page = scanner.build_dashboard(config)
             print(page)
@@ -280,6 +295,13 @@ def main(argv=None):
             scanner.run(config, args.backfill)
         elif args.command == "incidents":
             show_incidents(config, args.everything)
+        elif args.command == "triage" and args.suggest:
+            scanner.run(config, suggesting=True)
+        elif args.command == "triage" and args.accept:
+            accepted = store.accept(config, datetime.now(UTC), verdict=None if args.accept == "all" else args.accept)
+            for reference, verdict, reason in accepted:
+                print(f"{verdict:<7} {reference}")
+            print(f"{len(accepted)} suggestion(s) accepted." + ("" if accepted else " Run `secwatch triage --suggest` to get some."))
         elif args.command == "triage":
             triage(config, args.action, args.verdict, args.note)
         elif args.command == "resolve":

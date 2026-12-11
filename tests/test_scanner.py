@@ -221,7 +221,8 @@ class IsolationTest(ScanTestCase):
         self.investigate_at("12:30")
         staged = self.config.workspace / "playbook"
         self.assertEqual(sorted(path.name for path in staged.iterdir()),
-                         ["adaptive-rules.md", "datadog-queries.md", "playbook.md", "run-instructions.md", "runbook-leads.md"])
+                         ["adaptive-rules.md", "datadog-queries.md", "playbook.md", "run-instructions.md", "runbook-leads.md",
+                          "triage-instructions.md"])
         self.assertEqual((staged / "datadog-queries.md").read_text(), "site query notes\n")
         self.assertEqual((staged / "playbook.md").read_text(), (scanner.PLAYBOOK / "playbook.md").read_text())
         self.assertEqual((staged / "adaptive-rules.md").read_text(),

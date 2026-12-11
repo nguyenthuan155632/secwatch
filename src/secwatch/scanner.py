@@ -10,6 +10,7 @@ import dataclasses
 import fcntl
 import json
 import os
+import re
 import sys
 from collections import namedtuple
 from datetime import datetime, timedelta
@@ -20,7 +21,7 @@ from pathlib import Path
 from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
 from secwatch.config import HEARTBEAT
 from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
-                             slack_summary, split_private, thread_summary, validate)
+                             slack_summary, split_private, thread_summary, validate, without_ips)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
@@ -427,6 +428,61 @@ def build_dashboard(config, now=None):
     return target
 
 
+TRIAGE_BATCH = 25
+SUGGESTION = re.compile(r"^- `([a-z0-9-]+)` \| (attack|benign|unsure) \| (.+)$", re.M)
+
+
+def triage_cases(config, rows):
+    """What the triage run reads: each incident with the latest report text about it."""
+    wanted, texts = {row[0] for row in rows}, {}
+    for path in sorted(config.reports.glob("*.md"), key=lambda path: path.name, reverse=True)[:200]:
+        if len(texts) == len(wanted):
+            break
+        found = store.FINDINGS.search(path.read_text(encoding="utf-8")) if REPORT_NAME.fullmatch(path.name) else None
+        for part in re.split(r"(?m)^(?=### )", found[1]) if found else ():
+            pieces = re.split(r"\s[—–-]\s", part.splitlines()[0][4:]) if part.startswith("### ") else []
+            reference = store.slug(" ".join(pieces[:-1])) if len(pieces) > 1 else ""
+            if reference in wanted and reference not in texts:
+                texts[reference] = "\n".join(part.strip().splitlines()[1:])[:1800]
+    return "# Incidents to triage\n\n" + "\n".join(
+        f"## `{reference}`\n\nseverity {severity}, {'verified' if verified else 'unverified'}, first seen {first}, "
+        f"last evidence {evidence}, in {count} report(s)\n\n{texts.get(reference, '(no report text found)')}\n"
+        for reference, severity, verified, first, evidence, count in rows)
+
+
+def suggest(config, now):
+    """One gated agent run that suggests a verdict for open incidents nobody has decided. Return how many."""
+    store.sync(config)
+    rows = store.undecided(config, TRIAGE_BATCH)
+    if not rows:
+        print("Every open incident has a verdict or a suggestion")
+        return 0
+    agent = gate.backend(config)
+    servers, tools = agent.preflight(config)
+    gate.stage(config.workspace, playbook_files(config), None,
+               {**agent.files(servers, tools, Path.home()), gate.CASES: triage_cases(config, rows)})
+    prompt = ((PLAYBOOK / "triage-instructions.md").read_text(encoding="utf-8")
+              + f"\nTRIAGE_CASES\ncases: {gate.CASES}\ndraft_path: {gate.DRAFT}\ntime_budget_minutes: {config.agent_timeout // 60}\n")
+    stream = gate.invoke(config, prompt, tools)
+    calls, reads, blocked = gate.audit(stream, config.workspace, agent)
+    if not gate.draft_exists(config.workspace):
+        raise gate.GateError(f"The triage run ended without writing {gate.DRAFT}, after {calls} tool calls. "
+                             f"Its closing message: {gate.closing(stream)}")
+    draft, _ = redact(without_ips(gate.read_draft(config.workspace)), runner_secrets(config))
+    asked, items = {row[0] for row in rows}, {}
+    for reference, verdict, reason in SUGGESTION.findall(draft):
+        if reference in asked:
+            items.setdefault(reference, (reference, verdict, reason.strip()))
+    store.suggest(config, items.values(), now)
+    print(f"Suggested a verdict for {len(items)} of {len(rows)} incidents ({calls} tool calls, {reads} Datadog reads). "
+          "Accept them on the dashboard (`secwatch dashboard --serve`) or with `secwatch triage --accept`.")
+    try:
+        build_dashboard(config)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"Dashboard not updated: {error}", file=sys.stderr)
+    return len(items)
+
+
 def show(config, name=None):
     """Print one published report the way Slack would get it: the summary, then the plain summary."""
     reports = config.reports
@@ -443,7 +499,7 @@ def show(config, name=None):
         print("\n" + reply)
 
 
-def run(config, backfilling=False):
+def run(config, backfilling=False, suggesting=False):
     config.state_dir.mkdir(parents=True, exist_ok=True)
     with (config.state_dir / "run.lock").open("a") as lock:
         try:
@@ -453,4 +509,4 @@ def run(config, backfilling=False):
             return
         deliver_held(config)
         now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle)
-        (backfill if backfilling else investigate)(config, now)
+        (suggest if suggesting else backfill if backfilling else investigate)(config, now)

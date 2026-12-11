@@ -34,6 +34,7 @@ DRAFT = "report.md"
 PREVIOUS = "previous-report.md"
 VERDICTS = "operator-verdicts.md"
 LEADS = "leads.md"
+CASES = "triage-cases.md"
 # Read-only Datadog MCP tools a security scan needs. Anything else the server exposes is denied,
 # including notebook/dashboard writes, code execution, URL fetch and feedback submission.
 READ_TOOLS = frozenset({
@@ -56,7 +57,7 @@ READ_KINDS = {"readToolCall", "grepToolCall", "globToolCall", "lsToolCall"}
 WRITE_KINDS = {"editToolCall", "writeToolCall"}
 # Run inputs the agent must never rewrite. `.cursor/` holds the permissions themselves, and Cursor
 # would also load rules, hooks and MCP servers from it on the next run.
-PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, VERDICTS, LEADS, ".cursorrules", "AGENTS.md")
+PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, VERDICTS, LEADS, CASES, ".cursorrules", "AGENTS.md")
 SEARCH_ARGS = ("pattern", "regex", "query")  # Search text, not a location. It may start with "/".
 # Claude CLI: the only built-in tools that exist in the session, and its name for each audit kind.
 CLAUDE_TOOLS = {"Read": "readToolCall", "Grep": "grepToolCall", "Glob": "globToolCall", "Write": "writeToolCall",
