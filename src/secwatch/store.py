@@ -225,6 +225,14 @@ def incidents(config, everything=False):
         return [(*row, _verdict(database, config.scope, row[0])) for row in rows]
 
 
+def changes(config, since, limit=100):
+    """Incident changes at or after `since`, newest first, as (at, reference, change, detail)."""
+    with closing(connect(config)) as database:
+        return database.execute("SELECT at, reference, change, detail FROM changes WHERE scope=? AND at>=? "
+                                "ORDER BY at DESC, id DESC LIMIT ?",
+                                (config.scope, since.strftime(UTC_FORMAT), limit)).fetchall()
+
+
 def find(database, scope, text):
     """The one incident reference that `text` names, exactly or as a unique part."""
     wanted = slug(text)
