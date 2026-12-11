@@ -23,6 +23,7 @@ secwatch/
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
 │   ├── store.py               Incident store (SQLite): identity across reports, identifiers, operator verdicts, counts
+│   ├── serve.py               Local server for the dashboard with triage buttons (127.0.0.1 only)
 │   ├── dashboard.py           Local results page: one static HTML file built from the store and the reports
 │   ├── collect.py             Collection run: the query pack, sent through the gate and read back from the stream
 │   ├── detect.py              Leads from the counts: baselines, new values, correlation rules
@@ -35,6 +36,7 @@ secwatch/
 │       ├── datadog-queries.md Field semantics and query notes (site file, overridable)
 │       ├── adaptive-rules.md  Operator-approved query refinements (site file, overridable)
 │       ├── run-instructions.md Per-run message sent to the agent
+│       ├── triage-instructions.md Message for the triage run that suggests verdicts
 │       ├── runbook-leads.md   How the agent works through leads, read only when a run has them
 │       ├── query-pack.json    Count queries of the collection run (site file, overridable; the agent never sees it)
 │       └── rules.json         Correlation rules over the counts (site file, overridable; empty by default)
@@ -175,6 +177,9 @@ Commands work from any directory.
 | `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To uninstall. |
 | `secwatch show [REPORT]` | Prints a result in the terminal exactly as Slack would get it: the summary message, then the plain summary. Without an argument it shows the latest report; `REPORT` is any part of a report name, such as `2026-11-28` or `2026-11-28T2206`. Add `--service` for a scoped scan. | To read results without Slack, or to reread an old one. |
 | `secwatch dashboard [--open]` | Rebuilds the local results page and prints its path; `--open` opens it in the browser. The page is one HTML file in the state directory, rebuilt after every published scan. From the top: the verdict of the latest scan with its key numbers, counts of open incidents, gaps and leads, today's coverage as a timeline, open incidents (medium and high first, low behind a tab), what the latest scan asks of other teams, incident changes, scans per day, unreviewed time, and every scan of the last 7 days with its full report. It loads nothing from the network and runs no script. It names the fonts Inter, Space Grotesk and JetBrains Mono and uses them when they are installed; otherwise the system fonts. | To read results in a browser. Bookmark the file; it is always current. |
+| `secwatch dashboard --serve [--open]` | Serves the same page on this machine with buttons: **Attack**, **Benign** and **Unsure** on every incident, **Accept** on every suggested verdict, and one button to accept all benign suggestions. It runs until Ctrl-C. It listens on `127.0.0.1` only, its address holds a secret made at startup, and it refuses requests that name another host or come from another site. It records verdicts and does nothing else: no scan, no agent, no Datadog. | To triage in the browser. |
+| `secwatch triage --suggest` | One agent run through the gate that suggests a verdict, with a one-line reason, for up to 25 open incidents that have neither a verdict nor a suggestion. A suggestion decides nothing: the incident stays open and loud until you accept it. Needs `--agent` like a scan. | When untriaged incidents pile up. |
+| `secwatch triage --accept [attack\|benign\|unsure]` | Turns suggestions into verdicts: all of them, or only those of one kind. | To accept suggestions without the browser. |
 | `--no-slack` | Option for `scan`, `doctor` and `schedule install`: nothing is posted to Slack, including failure alerts. Failures still exit `1` and go to the log. `schedule install` writes the choice into the job, and `schedule status` shows it. | While you are trying things out, or when Slack is not where you read results. |
 | `--agent cursor\|claude` | Option for `scan`, `doctor`, `login` and `schedule install`: which agent CLI to use. The default is `cursor`. `schedule install` writes the choice into the job, and `schedule status` shows it. | To run with Claude CLI. |
 | `secwatch --help` | Shows usage. | — |

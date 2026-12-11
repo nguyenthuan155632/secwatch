@@ -136,6 +136,16 @@ details.full{margin:0 0 16px 24px}details.full summary{cursor:pointer;font-size:
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.55 'JetBrains Mono',ui-monospace,Menlo,monospace;color:#AEB9C6;
 margin:12px 0 0;padding:16px;border-radius:10px;background:#0C1117;border:1px solid #1A222C}
 :target{scroll-margin-top:20px}
+.sug{font-size:12.5px;color:#F2B24C;border-bottom:1px dotted #F2B24C;cursor:help}
+tr.why td{padding:0 12px 12px 44px;font-size:12.5px;color:#8D9AAB;white-space:normal;border-bottom:1px solid #18202A}
+.t tr:has(+tr.why) td{border-bottom:none}
+.act{display:flex;gap:6px;margin:0}.sidecards>.card{flex:1 1 340px}
+.act button{height:26px;padding:0 10px;border-radius:7px;border:1px solid #26313D;background:#141B23;color:#C4CED9;
+font:600 12px Inter,system-ui,sans-serif;cursor:pointer}
+.act button:hover{border-color:#5EEAD4;color:#E6ECF2}.act button.on{background:#1C2530;color:#E6ECF2;border-color:#3A4756}
+.act button.go{background:#5EEAD4;border-color:#5EEAD4;color:#06201C}
+.banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:0 24px 16px;padding:12px 14px;
+border-radius:10px;background:rgba(242,178,76,.08);border:1px solid rgba(242,178,76,.22);font-size:13px}
 """
 SHIELD = ('<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
           'stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3z"></path>'
@@ -221,7 +231,23 @@ def _table(headers, rows):
 NUMERIC = {"First seen", "Last evidence", "Reports", "Observed", "Usual", "Score"}
 
 
-def _incident_rows(incidents, now):
+def _verdict(reference, verdict, suggested, actions):
+    """The verdict cell: the operator's verdict, or a suggestion with its reason, and the buttons when served."""
+    suggestion = suggested.get(reference) if not verdict else None
+    cell = (f'<span class="sub">{escape(verdict.capitalize())}</span>' if verdict else
+            f'<span class="sug" title="{escape(suggestion[1])}">{escape(suggestion[0].capitalize())}?</span>' if suggestion
+            else '<span class="sub">Untriaged</span>')
+    if not actions:
+        return f"<td>{cell}</td>"
+    buttons = "".join(f'<button name="verdict" value="{name}"{" class=on" if name == verdict else ""}>{name.capitalize()}</button>'
+                      for name in store.VERDICTS)
+    accept = (f'<button class="go" formaction="{actions}/accept" title="{escape(suggestion[1])}">Accept</button>'
+              if suggestion else "")
+    return (f'<td>{cell}</td><td><form class="act" method="post" action="{actions}/triage">'
+            f'<input type="hidden" name="reference" value="{escape(reference)}">{accept}{buttons}</form></td>')
+
+
+def _incident_rows(incidents, now, suggested, actions):
     most = max((row[6] for row in incidents), default=1)
     return [
         f'<tr><td><div class="refcell"><span class="dot {escape(severity)}"></span><code>{escape(reference)}</code></div></td>'
@@ -230,7 +256,9 @@ def _incident_rows(incidents, now):
         f'<td class="num">{escape(store.age(first, now))}</td><td class="num">{escape(store.age(evidence, now))}</td>'
         f'<td class="num"><div class="repcell"><span class="repbar"><span style="width:{max(4, round(100 * count / most))}%">'
         f'</span></span><span>{count}</span></div></td>'
-        f'<td><span class="sub">{escape(verdict.capitalize() if verdict else "Untriaged")}</span></td></tr>'
+        f'{_verdict(reference, verdict, suggested, actions)}</tr>'
+        + (f'<tr class="why"><td colspan="{8 if actions else 7}">{escape(suggested[reference][1])}</td></tr>'
+           if reference in suggested and not verdict else "")
         for reference, severity, verified, state, first, evidence, count, verdict in incidents]
 
 
@@ -276,11 +304,12 @@ def _coverage(scans, gaps, now):
             '</div></section>')
 
 
-def render(config, now, days=7):
-    """The whole page as one HTML string."""
+def render(config, now, days=7, actions=""):
+    """The whole page as one HTML string. With `actions`, the URL prefix of the local server, it has triage buttons."""
     since = now - timedelta(days=days)
     store.sync(config)
     incidents = store.incidents(config)
+    suggested = store.suggestions(config)
     changes = store.changes(config, since, 14)
     leads = store.leads(config, int(since.timestamp()))
     gaps = store.gaps(config, since)
@@ -364,16 +393,26 @@ def render(config, now, days=7):
         '</div></div><div class="meter"><span style="flex:1;background:#1A222C"></span></div></div>')
 
     # Open incidents, medium and high first; the low ones behind a tab.
-    columns = ("Reference", "Severity", "Check", "First seen", "Last evidence", "Reports", "Verdict")
+    columns = ("Reference", "Severity", "Check", "First seen", "Last evidence", "Reports", "Verdict") + (("Decide",) if actions else ())
+    waiting = Counter(verdict for reference, (verdict, _) in suggested.items()
+                      if any(row[0] == reference and not row[7] for row in incidents))
+    banner = (f'<div class="banner"><span><strong>{sum(waiting.values())} suggested verdict{"" if sum(waiting.values()) == 1 else "s"}</strong> '
+              f'waiting · {waiting["attack"]} attack · {waiting["benign"]} benign · {waiting["unsure"]} unsure</span>'
+              + (f'<form class="act" method="post" action="{actions}/accept">'
+                 + (f'<button class="go" name="verdict" value="benign">Accept all {waiting["benign"]} benign</button>'
+                    if waiting["benign"] else "") + '<button class="go">Accept all</button></form>' if actions
+                 else '<span class="sub">Accept with <code>secwatch triage --accept</code> or on <code>secwatch dashboard --serve</code></span>')
+              + "</div>") if waiting else ""
     incident_card = (
-        '<div class="card" style="flex:999 1 720px;padding:24px 0 0;position:relative">'
+        f'<div class="card" id="incidents" style="flex:999 1 {"100%" if actions else "720px"};padding:24px 0 0;position:relative">'
         '<input class="tabr" type="radio" name="severity" id="tab-main" checked>'
         '<input class="tabr" type="radio" name="severity" id="tab-low">'
         '<div class="head between" style="align-items:center;padding:0 24px 16px"><div><h2 class="big">Open incidents</h2>'
         f'<p class="sub" style="margin:4px 0 0;font-size:13px">{len(grave)} medium or high · {len(minor)} low-priority</p></div>'
         f'<div class="tabs"><label for="tab-main">Med / High · {len(grave)}</label><label for="tab-low">Low · {len(minor)}</label></div></div>'
-        f'<div class="pane main">{_table(columns, _incident_rows(grave, now)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
-        f'<div class="pane low">{_table(columns, _incident_rows(minor, now)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
+        + banner +
+        f'<div class="pane main">{_table(columns, _incident_rows(grave, now, suggested, actions)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
+        f'<div class="pane low">{_table(columns, _incident_rows(minor, now, suggested, actions)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
         '<p class="foot">Triage with <code>secwatch triage REFERENCE attack|benign|unsure</code> · '
         'history and identifiers with <code>secwatch resolve REFERENCE</code></p></div>')
 
@@ -434,7 +473,7 @@ def render(config, now, days=7):
     scope = f" · services {', '.join(config.services)}" if config.services else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'{"; form-action 'self'" if actions else ""}">
 <title>secwatch</title><style>{CSS}</style></head><body><div class="page"><div class="wrap">
 <header class="between" style="align-items:center;padding-bottom:8px">
 <div class="brand"><div class="logo">{SHIELD}</div><div><span class="name display">secwatch</span>
@@ -447,7 +486,7 @@ def render(config, now, days=7):
 <section class="row"><div class="card hero">{hero}</div><div class="kpis">{kpis}</div></section>
 {_coverage(scans, gaps, now)}
 <section class="row" style="align-items:flex-start">{incident_card}
-{f'<div class="col" style="flex:1 1 340px">{side}</div>' if side else ''}</section>
+{f'<div class="{"row sidecards" if actions else "col"}" style="flex:1 1 340px">{side}</div>' if side else ''}</section>
 {f'<section class="card" style="padding:24px 0 8px"><div style="padding:0 24px 12px"><h2 class="big">Leads</h2><p class="sub" style="margin:4px 0 0;font-size:13px">Where the counts moved against their own history. A lead is a place to look, not a finding.</p></div>{_table(("Id", "Kind", "Query or rule", "From", "Observed", "Usual", "Score", "Key"), lead_rows)}</section>' if lead_rows else ''}
 <section class="row" style="align-items:stretch">
 <div class="card pad" style="flex:1 1 380px"><div class="between" style="margin-bottom:6px"><h2>Incident changes</h2>

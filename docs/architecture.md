@@ -116,6 +116,13 @@ Limits: the collection run is one more agent run per scan. Stream formats are pa
 
 `secwatch eval` runs the agent on a past window from a case file, through the same gate, and checks the draft with fixed patterns. It writes only under `evals/` in the state directory: no report, checkpoint, Slack message or incident. Case files are the operator's and are trusted like the config.
 
+## Triage help
+
+Two things shorten triage, and neither decides for the operator.
+
+- **Suggestions.** `secwatch triage --suggest` is a gated agent run like a scan: same preflight, permissions and audit, and it holds the run lock. Its input is `triage-cases.md`, a protected file with each undecided incident and the latest report text about it. Its only output is the draft, read as lines of `reference | verdict | reason`. The runner keeps a line only when the reference was asked for and the verdict is one of the three words; addresses and private values are removed from the reason. A suggestion is stored apart from verdicts and changes nothing about an incident until the operator accepts it, so text that an attacker planted in telemetry cannot silence an incident by itself.
+- **Buttons.** `secwatch dashboard --serve` serves the page with forms. The server binds `127.0.0.1`, puts a random secret in every path, requires a `Host` header that names it, and refuses a POST whose `Origin` is another site. The page still has no script, and its policy allows forms to this server only. The server writes verdicts and nothing else.
+
 ## Adaptive improvement
 
 Each experiment ends with a structured `- experiment: <id> | <area> | <result> | <interval>` line in `## Method state`. `secwatch proposals` reads only lines that match a strict pattern. It counts independent wins and marks `lost-coverage` candidates as rejected, so injected report text cannot reach the operator's terminal. An operator promotes a `ready` rule by adding it to `~/.config/secwatch/playbook/adaptive-rules.md`, which replaces the packaged copy, and removes it to roll back. Nothing self-modifies at runtime.
