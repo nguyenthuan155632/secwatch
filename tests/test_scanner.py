@@ -8,7 +8,7 @@ import unittest
 from urllib.parse import parse_qs
 
 from secwatch import gate, scanner
-from tests.support import ScanTestCase, datadog_call, tool_call
+from tests.support import ScanTestCase, claude_stream, datadog_call, tool_call
 
 
 class ScopeTest(ScanTestCase):
@@ -350,6 +350,24 @@ class ClaudeAgentTest(ScanTestCase):
         with self.assertRaisesRegex(gate.GateError, "datadog:execute_code"):
             self.investigate_at("12:30")
         self.assertFalse(self.published())
+
+    def test_agent_that_writes_no_report_fails_with_its_closing_message(self):
+        ended = json.dumps({"type": "result", "subtype": "success", "num_turns": 3,
+                            "result": "I could not\x1b[0m continue.\n" + "x" * 500})
+        stream = "\n".join([claude_stream(("mcp__datadog__analyze_datadog_logs", {"sql_query": "…"}, False), finished=False), ended])
+        real = self.fake_agent
+        self.agent.side_effect = lambda command, cwd, timeout: (
+            stream if "window_start_utc" in command[-1] else real(command, cwd, timeout))
+        with self.assertRaises(gate.GateError) as raised:
+            self.investigate_at("12:30")
+        message = str(raised.exception)
+        self.assertIn("The agent ended without writing report.md, after 1 tool calls and 1 Datadog reads. "
+                      "Its closing message: success, 3 turns: I could not [0m continue. xxx", message)
+        self.assertTrue(message.endswith("x…"))
+        self.assertLess(len(message), 600)
+        self.assertEqual(self.published(), [])
+        self.assertEqual(gate.closing(datadog_call()), "none")
+        self.assertEqual(gate.closing(json.dumps({"type": "result", "subtype": "error_max_turns"})), "error_max_turns, no text")
 
     def test_claude_denied_calls_publish_with_a_gate_warning(self):
         self.extra_calls = [("mcp__datadog__execute_code", {"code": "…"}, True),

@@ -197,7 +197,7 @@ def main(argv=None):
                         help="scan, doctor, schedule install: post nothing to Slack, not even failures. "
                              "Read results with `secwatch show`")
     parser.add_argument("--backfill", action="store_true",
-                        help="scan: review the most recent time an earlier scan skipped, without moving the checkpoint")
+                        help="scan: review the most recent gap an earlier scan left, without moving the checkpoint")
     parser.add_argument("--since", type=moment, metavar="DATE",
                         help="scan --backfill: backfill only gaps after this JST date or time (default: 7 days back)")
     parser.add_argument("--dismiss", action="store_true",

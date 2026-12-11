@@ -355,6 +355,22 @@ def draft_exists(workspace):
     return (Path(workspace) / DRAFT).exists()
 
 
+def closing(stream, limit=400):
+    """How the agent said it ended, from the stream's last result event, as one printable line.
+
+    It is the agent's own text and can repeat telemetry, so it is for an error message only.
+    """
+    last = None
+    for event in _events(stream):
+        last = event if event.get("type") == "result" else last
+    if last is None:
+        return "none"
+    parts = [str(last.get("subtype") or "no subtype"), *(f"{last[key]} turns" for key in ("num_turns",) if key in last)]
+    text = "".join(char if char.isprintable() else " " for char in str(last.get("result") or "")).strip()
+    text = " ".join(text.split())
+    return ", ".join(parts) + (f": {text[:limit]}{'…' if len(text) > limit else ''}" if text else ", no text")
+
+
 def _strings(value):
     """Every string inside a tool result, whatever its nesting."""
     if isinstance(value, str):

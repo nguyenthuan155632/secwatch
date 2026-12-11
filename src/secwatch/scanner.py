@@ -19,7 +19,7 @@ from pathlib import Path
 
 from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
 from secwatch.config import HEARTBEAT
-from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line,
+from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
                              slack_summary, split_private, thread_summary, validate)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
@@ -151,6 +151,9 @@ def examine(config, start, end, previous, experiment=False, gap=None, collecting
     stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout, experiment, gap,
                                               config.services, gate.VERDICTS in inputs, bool(leads)), tools)
     calls, reads, blocked = gate.audit(stream, config.workspace, agent)
+    if not gate.draft_exists(config.workspace):
+        raise gate.GateError(f"The agent ended without writing {gate.DRAFT}, after {calls} tool calls and {reads} Datadog reads. "
+                             f"Its closing message: {gate.closing(stream)}")
     draft, subjects = split_private(gate.read_draft(config.workspace))
     draft, removed = redact(draft, runner_secrets(config))
     body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
@@ -336,9 +339,10 @@ def investigate(config, end):
 
 
 def backfill(config, now):
-    """Review the most recent time that an earlier scan skipped, as a report of its own.
+    """Review time that an earlier scan skipped, as a report of its own.
 
-    Recent time goes first: an actor from today may still be active, and old logs matter less each day.
+    The most recent gap goes first: an actor from today may still be active, and old logs matter less
+    each day. Inside a gap the oldest part goes first, so each run continues from the report before it.
     The report is named by its window end, which lies before the latest report, so the coverage
     checkpoint does not move.
     """
@@ -352,12 +356,22 @@ def backfill(config, now):
         return
     start, end = gaps[-1]
     if config.max_window:
-        start = max(start, end - timedelta(seconds=config.max_window))
+        end = min(end, start + timedelta(seconds=config.max_window))
     target = report_path(reports, end)
     previous = max((path for path in reports.glob("*.md") if REPORT_NAME.fullmatch(path.name) and path.name < target.name),
                    key=lambda path: path.name, default=None)
     try:
-        found = examine(config, start, end, previous)
+        # The window can start after the previous report's checkpoint: after `--since`, a dismissed gap, or
+        # an earlier report that reviewed only part of its window. The agent stops on that unless it is told.
+        reached = read_header(previous.read_text(encoding="utf-8"))[2] if previous else start
+        found = examine(config, start, end, previous, gap=(reached, start) if reached < start else None)
+        if found.through <= start:
+            raise ValueError(f"The backfill run reviewed nothing ({found.status}), so no report was published. "
+                             f"The agent's reason: {' '.join(section_preview(found.body, 'Coverage issue').split())[:400]}")
+        named = end
+        while target.exists():  # An earlier run reviewed part of a window with this end. The header holds the true window.
+            named -= timedelta(seconds=1)
+            target = report_path(reports, named)
         publish(found.draft, target)
     except (OSError, ValueError, gate.GateError) as error:
         failed(config, start, end, error, "backfill", "Unchanged. Run `secwatch scan --backfill` again to retry.")

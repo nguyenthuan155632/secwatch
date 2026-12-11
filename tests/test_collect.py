@@ -219,7 +219,8 @@ class BackfillTest(ScanTestCase):
         self.assertIn("2026-11-28 21:30:00 - 2026-11-29 03:00:00 JST  (330 min)", self.run_cli("gaps"))
         latest = scanner.latest_report(self.reports).name
         output = self.run_cli("scan", "--backfill")
-        self.assertEqual(self.windows[-1], ("2026-11-28T16:00:00Z", "2026-11-28T18:00:00Z", "previous-report.md"))
+        self.assertEqual(self.windows[-1], ("2026-11-28T12:30:00Z", "2026-11-28T14:30:00Z", "previous-report.md"))
+        self.assertIn("unreviewed_gap: none\n", self.agent.call_args.args[0][-1])
         self.assertEqual((self.config.workspace / "previous-report.md").read_text(),
                          (self.reports / self.published()[0]).read_text())
         self.assertIn("1 gap(s) left in the last 7 days, 210 min: run the same command again", output)
@@ -227,7 +228,7 @@ class BackfillTest(ScanTestCase):
         self.assertEqual(scanner.latest_report(self.reports).name, latest)
         self.run_cli("scan", "--backfill")
         self.run_cli("scan", "--backfill")
-        self.assertEqual(self.windows[-1][:2], ("2026-11-28T12:30:00Z", "2026-11-28T14:00:00Z"))
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T16:30:00Z", "2026-11-28T18:00:00Z"))
         self.assertIn("No unreviewed gap", self.run_cli("gaps"))
         self.assertIn("No unreviewed gap", self.run_cli("scan", "--backfill"))
         self.investigate_at("20:30")
@@ -241,6 +242,8 @@ class BackfillTest(ScanTestCase):
         self.assertIn("No unreviewed gap since 2026-11-29 03:00 JST", self.run_cli("scan", "--backfill", "--since", "2026-11-29T03:00"))
         output = self.run_cli("scan", "--backfill", "--since", "2026-11-29T01:00")  # 16:00 UTC, inside the newer gap.
         self.assertEqual(self.windows[-1][:2], ("2026-11-28T16:00:00Z", "2026-11-28T18:00:00Z"))
+        # The report before this window stops at 12:30, so the agent is told the time between is knowingly skipped.
+        self.assertIn("unreviewed_gap: 2026-11-28T12:30:00Z/2026-11-28T16:00:00Z\n", self.agent.call_args.args[0][-1])
         self.assertIn("0 gap(s) left since 2026-11-29 01:00 JST", output)
         output = self.run_cli("gaps", "--dismiss", "--before", "2026-11-28T23:00")  # 14:00 UTC.
         self.assertIn("dismissed  2026-11-28 15:00:00 - 19:30:00 JST  (270 min)", output)
@@ -258,6 +261,33 @@ class BackfillTest(ScanTestCase):
                      ("incidents", "--restore"), ("gaps", "--dismiss", "--before", "yesterday")):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 self.run_cli(*argv)
+
+    def test_newest_gap_goes_first_and_a_partial_or_empty_backfill_can_be_retried(self):
+        self.investigate_at("06:00")
+        self.investigate_at("12:30")  # 06:00 to 10:30 is skipped.
+        self.investigate_at("20:00")  # 12:30 to 18:00 is skipped.
+        self.through = "2026-11-28T12:30:00Z"  # The agent reviews nothing.
+        with self.assertRaisesRegex(SystemExit, r"reviewed nothing \(partial\), so no report was published. "
+                                                "The agent's reason: A query failed."):
+            self.run_cli("scan", "--backfill")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T12:30:00Z", "2026-11-28T14:30:00Z"))
+        self.assertEqual(len(self.published()), 3)
+        self.through = "2026-11-28T13:00:00Z"  # Then only half an hour of the window.
+        self.run_cli("scan", "--backfill")
+        self.assertIn("2026-11-28T233000+0900.md", self.published())
+        self.through = None
+        self.run_cli("scan", "--backfill")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T13:00:00Z", "2026-11-28T15:00:00Z"))
+        self.run_cli("scan", "--backfill")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T15:00:00Z", "2026-11-28T17:00:00Z"))
+        self.through = "2026-11-28T17:30:00Z"
+        self.run_cli("scan", "--backfill")  # 17:00 to 18:00, reviewed to 17:30 and named by its end, 03:00 JST.
+        self.through = None
+        self.run_cli("scan", "--backfill")  # 17:30 to 18:00 has the same end, so the name steps back a second.
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T17:30:00Z", "2026-11-28T18:00:00Z"))
+        self.assertIn("2026-11-29T025959+0900.md", self.published())
+        self.run_cli("scan", "--backfill")
+        self.assertEqual(self.windows[-1][:2], ("2026-11-28T06:00:00Z", "2026-11-28T08:00:00Z"))
 
     def test_backfilled_report_adds_history_but_not_state(self):
         self.body = self.body.replace("None new.", "### accounts-spray — new, medium, verified\n\nEvidence.")
