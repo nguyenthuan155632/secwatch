@@ -30,7 +30,7 @@ launchd (every hour)
 
 The agent has exactly one way to reach production data: the `datadog` MCP server, limited to the read tools in `gate.READ_TOOLS`. Only the runner talks to Slack, and the agent never sees the Slack token. With `--no-slack` the runner posts nothing at all, and `secwatch show` prints the same text from the published report.
 
-After each published report the runner also rebuilds `dashboard.html` in the state directory (mode `0600`). It is built only from the incident store and the published reports, so it can be deleted and rebuilt at any time. Report text can repeat attacker-controlled telemetry, so every value is escaped and the page's content security policy allows no script, image or request. A failure to build it is logged and never fails the scan.
+After each published report the runner also rebuilds `dashboard.html` in the state directory (mode `0600`). It is built only from the incident store and the published reports, so it can be deleted and rebuilt at any time. Report text can repeat attacker-controlled telemetry, so every value is escaped and the page's content security policy allows no script, image, font or request. The tabs and folded reports are plain HTML and CSS. The headline, the key numbers and the lists for other teams are read from the report's Plain summary by its fixed headings; a report that lacks them shows fewer cards, never wrong ones. A failure to build it is logged and never fails the scan.
 
 ## Trust boundaries
 
