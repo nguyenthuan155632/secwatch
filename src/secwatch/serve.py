@@ -37,7 +37,9 @@ def handler(config, token):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
+            # Not `no-referrer`: under it a browser sends `Origin: null` with a form post, and the origin check
+            # below would refuse the operator's own click. `same-origin` keeps the secret out of other sites.
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("X-Frame-Options", "DENY")
             if location:
                 self.send_header("Location", location)

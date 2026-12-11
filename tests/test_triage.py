@@ -124,7 +124,10 @@ class ServeTest(TriageCase):
         self.assertIn(f'<form class="act" method="post" action="{prefix}/triage"><input type="hidden" name="reference" '
                       f'value="accounts-spray"><button class="go" formaction="{prefix}/accept"', html)
         self.assertIn("Accept all 1 benign</button>", html)
-        status, html, url = self.request("triage", "reference=image-worker-scan&verdict=benign&note=known+scanner")
+        with urllib.request.urlopen(self.url) as response:
+            self.assertEqual(response.headers["Referrer-Policy"], "same-origin")
+        own = self.url[:self.url.index("/", 8)]  # A browser sends its own origin with a form post.
+        status, html, url = self.request("triage", "reference=image-worker-scan&verdict=benign&note=known+scanner", {"Origin": own})
         self.assertEqual((status, url), (200, self.url + "#incidents"))  # Redirected back to the page.
         self.assertEqual(self.verdicts()["image-worker-scan"], "benign")
         self.assertEqual(store.resolve(self.config, "image-worker-scan")["labels"][0][2], "known scanner")
@@ -140,6 +143,7 @@ class ServeTest(TriageCase):
         self.assertEqual(self.request(headers={"Host": "evil.example:80"})[0], 404)
         body = "reference=accounts-spray&verdict=benign"
         self.assertEqual(self.request("triage", body, {"Origin": "http://evil.example"})[0], 404)
+        self.assertEqual(self.request("triage", body, {"Origin": "null"})[0], 404)  # A sandboxed frame or a file page.
         self.assertEqual(self.request("triage", "reference=accounts-spray&verdict=nonsense")[0], 400)
         self.assertEqual(self.request("triage", "reference=no-such-incident&verdict=benign")[0], 400)
         self.assertEqual(self.request("triage", "x" * 9000)[0], 400)
