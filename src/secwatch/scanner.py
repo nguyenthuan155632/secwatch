@@ -17,7 +17,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from secwatch import collect, detect, evals, gate, notify, proposals, store
+from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
 from secwatch.config import HEARTBEAT
 from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line,
                              slack_summary, split_private, thread_summary, validate)
@@ -173,6 +173,8 @@ def instructions(start, end, previous, budget, experiment=True, gap=None, servic
 
 def alert(config, message):
     """Best-effort operator alert that never masks the original failure."""
+    if not config.slack:
+        return  # The caller raises the error, which the command prints and the log keeps.
     try:
         notify.post(config.slack_token(), config.slack_channel, message)
     except (OSError, ValueError, RuntimeError) as error:
@@ -225,6 +227,8 @@ def deliver(config, message, reply):
 
 def deliver_held(config):
     """Send summaries that an earlier run published but could not post, oldest first."""
+    if not config.slack:
+        return  # They stay held until a run that may post.
     held = config.state_dir / "undelivered"
     for path in sorted(held.glob("*.json")):
         try:
@@ -248,6 +252,10 @@ def finish(config, found, target, start, end, gap=None, title=""):
           f"{found.calls} tool calls, {found.reads} Datadog reads, {len(found.blocked)} blocked"
           + (f" ({', '.join(found.blocked)})" if found.blocked else ""))
     changes = remember(config, target, found.subjects)
+    try:
+        build_dashboard(config)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"Dashboard not updated: {error}", file=sys.stderr)
     message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services)
     if changes:
         message += "\n\n*Incident changes*\n" + "\n".join(f"• {line}" for line in changes)
@@ -262,6 +270,9 @@ def finish(config, found, target, start, end, gap=None, title=""):
         message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
                     f"{config.max_window // 3600} h old (`max_window_hours`). `secwatch scan --backfill` reviews it.")
     reply = thread_summary(found.body)
+    if not config.slack:
+        print("Slack not posted (--no-slack). Read the result with `secwatch show` or `secwatch dashboard --open`.")
+        return
     if quiet(config, found.status, changes, found.blocked or gap or found.removed or title):
         print("Slack not posted: no incident changed (slack_mode is `changes`)")
         return
@@ -389,6 +400,29 @@ def run_evals(config, name=None, report=None):
             for passed, description in results:
                 print(f"      {'ok  ' if passed else 'FAIL'}  {description}")
     return failures
+
+
+def build_dashboard(config, now=None):
+    """Write the local results page. Return its path."""
+    target = dashboard.path(config)
+    write_private(target, dashboard.render(config, now or dashboard.now()))
+    return target
+
+
+def show(config, name=None):
+    """Print one published report the way Slack would get it: the summary, then the plain summary."""
+    reports = config.reports
+    report = latest_report(reports) if name is None else next(
+        (path for path in sorted(reports.glob("*.md"), reverse=True) if REPORT_NAME.fullmatch(path.name) and name in path.name), None)
+    if report is None:
+        raise ValueError(f"No report matches `{name}` in {reports}" if name else f"No report yet in {reports}")
+    text = report.read_text(encoding="utf-8")
+    start, end, through, status = read_header(text)
+    body = text.split("\n---\n", 1)[1].strip()
+    print(slack_summary(body, start, end, through, status, display(report), config.services))
+    reply = thread_summary(body)
+    if reply:
+        print("\n" + reply)
 
 
 def run(config, backfilling=False):

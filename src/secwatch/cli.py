@@ -3,9 +3,9 @@
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
           | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | resolve REFERENCE
-          | scan --backfill | gaps [--days N] | leads [--days N] | eval [CASE] [--report FILE]
+          | scan --backfill | gaps [--days N] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
-         [--agent cursor|claude]
+         [--agent cursor|claude] [--no-slack]
 """
 
 import argparse
@@ -29,14 +29,17 @@ SCHEDULE_ACTIONS = ("install", "start", "stop", "status", "remove")
 def doctor(config):
     agent = gate.backend(config)
     servers, tools = agent.preflight(config)
-    team, user = notify.check(config.slack_token())
+    team, user = notify.check(config.slack_token()) if config.slack else ("", "")
     print(f"agent: {agent.label} ({agent.binary(config)})")
     print(f"workspace: {config.workspace}")
     print(f"datadog: ready, {len(gate.READ_TOOLS & tools)} read tools allowed, "
           f"{len(tools - gate.READ_TOOLS)} other Datadog tools denied")
     print("\n".join(agent.summary(servers, tools, Path.home())))
-    print(f"slack token: valid for bot `{user}` in workspace `{team}` (auth.test, nothing posted)")
-    print(f"slack channel: {config.slack_channel} (invite the bot to it, or posts fail with not_in_channel)")
+    if config.slack:
+        print(f"slack token: valid for bot `{user}` in workspace `{team}` (auth.test, nothing posted)")
+        print(f"slack channel: {config.slack_channel} (invite the bot to it, or posts fail with not_in_channel)")
+    else:
+        print("slack: off for this command (--no-slack), token not checked")
     overrides = [name for name, path in scanner.playbook_files(config).items() if path.parent != scanner.PLAYBOOK]
     print(f"state: {config.state_dir}")
     print(f"playbook overrides: {', '.join(overrides) or 'none'}")
@@ -120,8 +123,8 @@ def show_leads(config, days):
 def manage_schedule(config, action, interval):
     if action == "install":
         path, command = schedule.install(config, interval)
-        print(f"Installed {path}: runs `{command} scan` with {gate.backend(config).label} every {interval} s, "
-              f"logs to {schedule.log_path()}")
+        print(f"Installed {path}: runs `{command} scan` with {gate.backend(config).label} every {interval} s"
+              f"{'' if config.slack else ', without Slack'}, logs to {schedule.log_path()}")
     elif action == "start":
         started = schedule.start()
         print("Started: the next scan runs after one interval (`secwatch scan` to scan now)" if started
@@ -134,7 +137,8 @@ def manage_schedule(config, action, interval):
         if not info["installed"]:
             print("Not installed (`secwatch schedule install`)")
             return
-        print(f"plist: {info['plist']}, every {info['interval']} s, agent {info['agent']}")
+        print(f"plist: {info['plist']}, every {info['interval']} s, agent {info['agent']}"
+              + ("" if info.get("slack", True) else ", Slack off (--no-slack)"))
         print(f"launchd: {'loaded' if info['loaded'] else 'not loaded'}, "
               f"{'enabled' if info['enabled'] else 'disabled (stopped)'}")
         if info["loaded"]:
@@ -151,7 +155,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="scan",
                         choices=("scan", "doctor", "login", "proposals", "services", "incidents", "triage",
-                                 "resolve", "gaps", "leads", "eval", "schedule"),
+                                 "resolve", "gaps", "leads", "eval", "show", "dashboard", "schedule"),
                         help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
                              "proposals lists adaptive experiments and rules ready to promote; "
@@ -160,10 +164,18 @@ def main(argv=None):
                              "triage records your verdict on one; resolve shows its identifiers and history; "
                              "gaps lists time no scan reviewed; leads lists what the baselines and rules flagged; "
                              "eval runs your regression cases against the agent; "
+                             "show prints the latest result in the terminal, as Slack would get it; "
+                             "dashboard rebuilds the local results page; "
                              "schedule installs, starts, stops, shows or removes the launchd job")
     parser.add_argument("action", nargs="?",
                         help="schedule: install, start, stop, status or remove. services: text or pattern to match. "
-                             "triage, resolve: the incident reference, or a unique part of it. eval: one case name")
+                             "triage, resolve: the incident reference, or a unique part of it. eval: one case name. "
+                             "show: part of a report name, such as 2026-11-28 or 2026-11-28T2206")
+    parser.add_argument("--open", action="store_true", dest="open_page",
+                        help="dashboard: open the page in the default browser")
+    parser.add_argument("--no-slack", action="store_false", dest="slack",
+                        help="scan, doctor, schedule install: post nothing to Slack, not even failures. "
+                             "Read results with `secwatch show`")
     parser.add_argument("--backfill", action="store_true",
                         help="scan: review the oldest time an earlier scan skipped, without moving the checkpoint")
     parser.add_argument("--report", metavar="FILE", help="eval: judge this report file and run no agent")
@@ -199,14 +211,18 @@ def main(argv=None):
         parser.error("--backfill applies only to a scan of everything")
     if args.report and args.command != "eval":
         parser.error("--report applies only to eval")
-    if args.command not in ("schedule", "services", "triage", "resolve", "eval") and args.action is not None:
+    if args.open_page and args.command != "dashboard":
+        parser.error("--open applies only to dashboard")
+    if not args.slack and args.command not in ("scan", "doctor", "schedule"):
+        parser.error("--no-slack applies only to scan, doctor and schedule install")
+    if args.command not in ("schedule", "services", "triage", "resolve", "eval", "show") and args.action is not None:
         parser.error(f"`{args.command}` takes no argument `{args.action}`")
-    if args.service and args.command != "scan":
-        parser.error("--service applies only to scan")
+    if args.service and args.command not in ("scan", "show", "dashboard"):
+        parser.error("--service applies only to scan, show and dashboard")
     if args.refresh and args.command != "services":
         parser.error("--refresh applies only to services")
     try:
-        config = dataclasses.replace(settings.load(), agent_kind=args.agent,
+        config = dataclasses.replace(settings.load(), agent_kind=args.agent, slack=args.slack,
                                      services=settings.service_patterns(args.service))
         if args.command == "proposals":
             show_proposals(config, args.days)
@@ -214,6 +230,13 @@ def main(argv=None):
             services.show(config, args.action, args.refresh)
         elif args.command == "schedule":
             manage_schedule(config, args.action, args.interval)
+        elif args.command == "dashboard":
+            page = scanner.build_dashboard(config)
+            print(page)
+            if args.open_page:
+                subprocess.run(["open", str(page)], check=True)
+        elif args.command == "show":
+            scanner.show(config, args.action)
         elif args.command == "gaps":
             show_gaps(config, args.days)
         elif args.command == "leads":

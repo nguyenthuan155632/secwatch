@@ -31,11 +31,12 @@ def program():
     return str(Path(found).absolute())
 
 
-def render(command, interval, home=None, agent="cursor"):
+def render(command, interval, home=None, agent="cursor", slack=True):
     log = str(log_path(home))
     return plistlib.dumps({
         "Label": LABEL,
-        "ProgramArguments": [command, "scan", *(["--agent", agent] if agent != "cursor" else [])],
+        "ProgramArguments": [command, "scan", *(["--agent", agent] if agent != "cursor" else []),
+                             *([] if slack else ["--no-slack"])],
         "StartInterval": interval,
         "RunAtLoad": False,
         "StandardOutPath": log,
@@ -89,7 +90,7 @@ def install(config, interval=DEFAULT_INTERVAL, home=None):
     command = program()
     if path.exists():
         _launchctl("bootout", domain(), str(path), check=False)
-    path.write_bytes(render(command, interval, home, config.agent_kind))
+    path.write_bytes(render(command, interval, home, config.agent_kind, config.slack))
     _launchctl("enable", service(), check=False)
     _bootstrap(path)
     return path, command
@@ -123,6 +124,7 @@ def status(home=None):
         arguments = job.get("ProgramArguments", [])
         info["interval"] = job.get("StartInterval")
         info["agent"] = arguments[arguments.index("--agent") + 1] if "--agent" in arguments[:-1] else "cursor"
+        info["slack"] = "--no-slack" not in arguments
     disabled = _launchctl("print-disabled", domain(), check=False).stdout or ""
     for line in disabled.splitlines():
         if line.strip().startswith(f'"{LABEL}"'):

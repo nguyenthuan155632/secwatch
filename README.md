@@ -23,6 +23,7 @@ secwatch/
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
 │   ├── store.py               Incident store (SQLite): identity across reports, identifiers, operator verdicts, counts
+│   ├── dashboard.py           Local results page: one static HTML file built from the store and the reports
 │   ├── collect.py             Collection run: the query pack, sent through the gate and read back from the stream
 │   ├── detect.py              Leads from the counts: baselines, new values, correlation rules
 │   ├── evals.py               Regression cases: a past window and the facts a good report must state
@@ -171,6 +172,9 @@ Commands work from any directory.
 | `secwatch schedule start` | Enables and loads a stopped job. The next scan runs after one interval. | To resume after `stop`. |
 | `secwatch schedule status` | Shows the interval, whether launchd has the job loaded and enabled, whether a scan is running, and the last exit code. Changes nothing. | To check the schedule. |
 | `secwatch schedule remove` | Unloads and deletes the job. Reports and config stay. | To uninstall. |
+| `secwatch show [REPORT]` | Prints a result in the terminal exactly as Slack would get it: the summary message, then the plain summary. Without an argument it shows the latest report; `REPORT` is any part of a report name, such as `2026-11-28` or `2026-11-28T2206`. Add `--service` for a scoped scan. | To read results without Slack, or to reread an old one. |
+| `secwatch dashboard [--open]` | Rebuilds the local results page and prints its path; `--open` opens it in the browser. The page is one HTML file in the state directory, rebuilt after every published scan: the latest scan as Slack would get it, open incidents, incident changes, leads, unreviewed time, and the scans of the last 7 days with their full reports. It loads nothing from the network and runs no script. | To read results in a browser. Bookmark the file; it is always current. |
+| `--no-slack` | Option for `scan`, `doctor` and `schedule install`: nothing is posted to Slack, including failure alerts. Failures still exit `1` and go to the log. `schedule install` writes the choice into the job, and `schedule status` shows it. | While you are trying things out, or when Slack is not where you read results. |
 | `--agent cursor\|claude` | Option for `scan`, `doctor`, `login` and `schedule install`: which agent CLI to use. The default is `cursor`. `schedule install` writes the choice into the job, and `schedule status` shows it. | To run with Claude CLI. |
 | `secwatch --help` | Shows usage. | — |
 
