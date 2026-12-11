@@ -2,21 +2,25 @@
 
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
+          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | resolve REFERENCE
+          | scan --backfill | gaps [--days N] | leads [--days N] | eval [CASE] [--report FILE]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude]
 """
 
 import argparse
 import dataclasses
+import json
 import os
+import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from secwatch import config as settings
-from secwatch import gate, notify, proposals, scanner, schedule, services
-from secwatch.report import UTC
+from secwatch import gate, notify, proposals, scanner, schedule, services, store
+from secwatch.report import JST, UTC, jst_range
 
 
 SCHEDULE_ACTIONS = ("install", "start", "stop", "status", "remove")
@@ -48,6 +52,69 @@ def show_proposals(config, days):
     rules = scanner.playbook_files(config)["adaptive-rules.md"]
     rows = proposals.summarize(config.reports, rules, datetime.now(UTC), days)
     print(proposals.render(rows, days))
+
+
+def show_incidents(config, everything):
+    store.sync(config)
+    rows, now = store.incidents(config, everything), datetime.now(UTC)
+    if not rows:
+        print("No incidents." if everything else "No open incidents (`--all` lists closed and expired ones).")
+        return
+    print(f"{'REFERENCE':<44} {'SEV':<6} {'CHECK':<10} {'STATE':<8} {'FIRST':>5} {'EVIDENCE':>8} {'SEEN':>4}  VERDICT")
+    for reference, severity, verified, state, first, evidence, count, verdict in rows:
+        print(f"{reference:<44} {severity:<6} {'verified' if verified else 'unverified':<10} {state:<8} "
+              f"{store.age(first, now):>5} {store.age(evidence, now):>8} {count:>4}  {verdict or '-'}")
+    print(f"\n{len(rows)} incident(s). FIRST and EVIDENCE are ages. Details: `secwatch resolve REFERENCE`.")
+
+
+def triage(config, reference, verdict, note):
+    store.sync(config)
+    reference = store.triage(config, reference, verdict, note, datetime.now(UTC))
+    print(f"Recorded `{verdict}` for {reference}." + (" The incident is closed, and stays quiet in Slack unless "
+          "its severity rises." if verdict == "benign" else "") + " The next scan shows the verdict to the agent.")
+
+
+def resolve(config, reference):
+    store.sync(config)
+    found = store.resolve(config, reference)
+    severity, peak, verified, state, first, last, evidence, count = found["incident"]
+    print(f"{found['reference']}: {severity} (peak {peak}), {'verified' if verified else 'unverified'}, {state}")
+    print(f"first seen {first}, last seen {last}, last evidence {evidence}, in {count} report(s)")
+    print("\nIdentifiers" + ("" if found["subjects"] else ": none recorded. The agent records them from the scan "
+                             "after this release; an edge-only finding may have none."))
+    for system, value, first_report, last_report in found["subjects"]:
+        print(f"  {system:<24} {value}  ({first_report.removesuffix('.md')} to {last_report.removesuffix('.md')})")
+    print("\nHistory")
+    for at, change, detail, report in found["changes"]:
+        print(f"  {at}  {change}" + (f" ({detail})" if detail else "") + f"  {report}")
+    for at, verdict, note in found["labels"]:
+        print(f"  {at}  verdict {verdict}" + (f": {note}" if note else ""))
+
+
+def show_gaps(config, days):
+    store.sync(config)
+    gaps = store.gaps(config, datetime.now(UTC) - timedelta(days=days))
+    if not gaps:
+        print(f"No unreviewed gap in the last {days} days.")
+        return
+    for start, end in gaps:
+        print(f"{jst_range(start, end)}  ({int((end - start).total_seconds() // 60)} min)")
+    print(f"\n{len(gaps)} gap(s). `secwatch scan --backfill` reviews the oldest one from the last "
+          f"{scanner.BACKFILL_DAYS} days, up to `max_window_hours` at a time.")
+
+
+def show_leads(config, days):
+    now = datetime.now(UTC)
+    rows = store.leads(config, int((now - timedelta(days=days)).timestamp()))
+    if not rows:
+        print(f"No leads in the last {days} days." + ("" if config.collect else
+              " Collection is off: set \"collect\": true in the config to start building baselines."))
+        return
+    print(f"{'ID':<7} {'KIND':<10} {'QUERY OR RULE':<26} {'FROM (JST)':<17} {'MIN':>4} {'OBSERVED':>9} {'USUAL':>8} {'SCORE':>7}  KEY")
+    for number, kind, source, key, first, last, observed, usual, score in rows:
+        start = datetime.fromtimestamp(first, JST)
+        print(f"L{number:<6} {kind:<10} {source:<26} {start:%m-%d %H:%M}       {(last - first) // 60 + 5:>4} "
+              f"{observed:>9g} {usual:>8g} {score:>7g}  {' / '.join(json.loads(key))}")
 
 
 def manage_schedule(config, action, interval):
@@ -83,20 +150,34 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="secwatch", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="scan",
-                        choices=("scan", "doctor", "login", "proposals", "services", "schedule"),
+                        choices=("scan", "doctor", "login", "proposals", "services", "incidents", "triage",
+                                 "resolve", "gaps", "leads", "eval", "schedule"),
                         help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
                              "proposals lists adaptive experiments and rules ready to promote; "
                              "services lists production service names, filtered by an optional text or pattern; "
+                             "incidents lists what the scans found, one line per incident; "
+                             "triage records your verdict on one; resolve shows its identifiers and history; "
+                             "gaps lists time no scan reviewed; leads lists what the baselines and rules flagged; "
+                             "eval runs your regression cases against the agent; "
                              "schedule installs, starts, stops, shows or removes the launchd job")
     parser.add_argument("action", nargs="?",
-                        help="schedule: install, start, stop, status or remove. services: text or pattern to match")
+                        help="schedule: install, start, stop, status or remove. services: text or pattern to match. "
+                             "triage, resolve: the incident reference, or a unique part of it. eval: one case name")
+    parser.add_argument("--backfill", action="store_true",
+                        help="scan: review the oldest time an earlier scan skipped, without moving the checkpoint")
+    parser.add_argument("--report", metavar="FILE", help="eval: judge this report file and run no agent")
+    parser.add_argument("verdict", nargs="?", choices=store.VERDICTS, help="triage: your verdict on the incident")
+    parser.add_argument("--note", default="", help="triage: one line on why, shown to the agent in later scans")
+    parser.add_argument("--all", action="store_true", dest="everything",
+                        help="incidents: include closed and expired incidents")
     parser.add_argument("--service", action="append", default=[], metavar="PATTERN",
                         help="scan: review only matching services, for example `storefront*`. Repeat for more. "
                              "A scoped scan keeps its own reports and checkpoint")
     parser.add_argument("--refresh", action="store_true",
                         help="services: ask Datadog again instead of using the saved list")
-    parser.add_argument("--days", type=int, default=14, help="proposals: how many days of reports to read")
+    parser.add_argument("--days", type=int, default=14,
+                        help="proposals, gaps, leads: how many days to look back (default 14)")
     parser.add_argument("--interval", type=int, default=schedule.DEFAULT_INTERVAL,
                         help="schedule install: seconds between scans (default 3600)")
     parser.add_argument("--agent", choices=sorted(gate.AGENTS), default="cursor",
@@ -106,7 +187,19 @@ def main(argv=None):
         parser.error("--days must be at least 1")
     if args.command == "schedule" and args.action not in SCHEDULE_ACTIONS:
         parser.error("use `schedule install|start|stop|status|remove`")
-    if args.command not in ("schedule", "services") and args.action is not None:
+    if args.command in ("triage", "resolve") and not args.action:
+        parser.error(f"`{args.command}` needs an incident reference (see `secwatch incidents`)")
+    if (args.command == "triage") != (args.verdict is not None):
+        parser.error("use `triage REFERENCE attack|benign|unsure`")
+    if args.note and args.command != "triage":
+        parser.error("--note applies only to triage")
+    if args.everything and args.command != "incidents":
+        parser.error("--all applies only to incidents")
+    if args.backfill and (args.command != "scan" or args.service):
+        parser.error("--backfill applies only to a scan of everything")
+    if args.report and args.command != "eval":
+        parser.error("--report applies only to eval")
+    if args.command not in ("schedule", "services", "triage", "resolve", "eval") and args.action is not None:
         parser.error(f"`{args.command}` takes no argument `{args.action}`")
     if args.service and args.command != "scan":
         parser.error("--service applies only to scan")
@@ -121,9 +214,24 @@ def main(argv=None):
             services.show(config, args.action, args.refresh)
         elif args.command == "schedule":
             manage_schedule(config, args.action, args.interval)
+        elif args.command == "gaps":
+            show_gaps(config, args.days)
+        elif args.command == "leads":
+            show_leads(config, args.days)
+        elif args.command == "eval":
+            if scanner.run_evals(config, args.action, args.report):
+                sys.exit(1)
+        elif args.command == "scan":
+            scanner.run(config, args.backfill)
+        elif args.command == "incidents":
+            show_incidents(config, args.everything)
+        elif args.command == "triage":
+            triage(config, args.action, args.verdict, args.note)
+        elif args.command == "resolve":
+            resolve(config, args.action)
         else:
-            {"scan": scanner.run, "doctor": doctor, "login": login}[args.command](config)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            {"doctor": doctor, "login": login}[args.command](config)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, sqlite3.Error) as error:
         sys.exit(str(error))
 
 

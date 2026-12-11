@@ -27,7 +27,9 @@ SERVICE_PATTERN = re.compile(r"[A-Za-z0-9*][A-Za-z0-9._*-]{0,99}")  # A Datadog 
 MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
-        "max_window_hours"}
+        "max_window_hours", "slack_mode", "collect", "collect_model"}
+SLACK_MODES = ("every-scan", "changes")
+HEARTBEAT = 24 * 3600  # In `changes` mode a quiet scanner still posts this often, so silence means trouble.
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,9 @@ class Config:
     max_window: int = 0  # Longest window in seconds. Older time is skipped and reported. 0 means no limit.
     datadog_mcp_url: str = DEFAULT_DATADOG_MCP_URL  # Claude CLI only. Cursor reads its own ~/.cursor/mcp.json.
     services: tuple = ()  # Service name patterns from `--service`. Empty means every production service.
+    collect: bool = False  # Run the query pack before each scan and give the agent the leads it produces.
+    collect_model: str = ""  # Model for the collection run. Empty means the scan's own model.
+    slack_mode: str = "every-scan"  # `changes` posts only when an incident changes or the scan needs attention.
 
     @property
     def playbook_overrides(self):
@@ -131,6 +136,12 @@ def load(config_dir=CONFIG_DIR, home=None):
     max_window = data.get("max_window_hours", DEFAULT_MAX_WINDOW_HOURS)
     if not isinstance(max_window, int) or isinstance(max_window, bool) or not 0 <= max_window <= 168:
         raise ValueError("max_window_hours must be an integer between 0 and 168")
+    collect, collect_model = data.get("collect", False), data.get("collect_model", "")
+    if not isinstance(collect, bool) or not isinstance(collect_model, str) or collect_model.startswith("-"):
+        raise ValueError("collect must be true or false, and collect_model a model name")
+    slack_mode = data.get("slack_mode", SLACK_MODES[0])
+    if slack_mode not in SLACK_MODES:
+        raise ValueError(f"slack_mode must be one of: {', '.join(SLACK_MODES)}")
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
     if workspace.resolve() == home or home in workspace.resolve().parents:
@@ -152,4 +163,7 @@ def load(config_dir=CONFIG_DIR, home=None):
         claude_model=claude_model,
         datadog_mcp_url=url,
         max_window=max_window * 3600,
+        slack_mode=slack_mode,
+        collect=collect,
+        collect_model=collect_model,
     )

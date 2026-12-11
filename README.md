@@ -4,7 +4,9 @@ Scheduled production security scan for any service observed in Datadog. Every ho
 
 - Reports go to `~/.local/state/secwatch/reports/`. The header of the latest report is the coverage checkpoint.
 - Checks cover edge and application traffic, identity and sessions, authorization and privilege, sensitive data and business actions, and cloud and workload activity.
-- The runner uses only the Python standard library. It has no dependencies, no database, no services to deploy, and no other telemetry path.
+- The runner uses only the Python standard library. It has no dependencies, no services to deploy, and no other telemetry path. Its only database is one local SQLite file that is built from the reports.
+- Optionally, a fixed set of count queries runs before each scan. The runner compares the counts with each service's own history and hands the agent the places where the numbers moved, as leads to verify.
+- Every finding is tracked as an incident with one identity across scans. `secwatch incidents` lists them, `secwatch resolve` shows the user IDs behind one, and `secwatch triage` records your verdict.
 - How the gate works and what it trusts: [architecture](docs/architecture.md).
 
 ## Layout
@@ -20,6 +22,10 @@ secwatch/
 │   ├── scanner.py             One scan: checkpoint -> gate -> validate -> publish -> Slack
 │   ├── report.py              Report contract, privacy gate, Slack preview
 │   ├── notify.py              Slack delivery
+│   ├── store.py               Incident store (SQLite): identity across reports, identifiers, operator verdicts, counts
+│   ├── collect.py             Collection run: the query pack, sent through the gate and read back from the stream
+│   ├── detect.py              Leads from the counts: baselines, new values, correlation rules
+│   ├── evals.py               Regression cases: a past window and the facts a good report must state
 │   ├── proposals.py           Read-only summary of adaptive experiments across reports
 │   ├── services.py            Production service inventory for `--service`
 │   ├── schedule.py            Installs, starts, stops or removes the launchd job
@@ -27,7 +33,10 @@ secwatch/
 │       ├── playbook.md        What the agent investigates and how it reports
 │       ├── datadog-queries.md Field semantics and query notes (site file, overridable)
 │       ├── adaptive-rules.md  Operator-approved query refinements (site file, overridable)
-│       └── run-instructions.md Per-run message sent to the agent
+│       ├── run-instructions.md Per-run message sent to the agent
+│       ├── runbook-leads.md   How the agent works through leads, read only when a run has them
+│       ├── query-pack.json    Count queries of the collection run (site file, overridable; the agent never sees it)
+│       └── rules.json         Correlation rules over the counts (site file, overridable; empty by default)
 ├── docs/
 │   ├── architecture.md        Trust boundaries and the three gate layers
 │   ├── operations.md          Files, schedule and failure runbook
@@ -39,8 +48,8 @@ On the machine, secwatch keeps everything outside the package:
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/secwatch/` | `config.json`, `slack.token`, and optional site playbook files in `playbook/` |
-| `~/.local/state/secwatch/` | `reports/` (mode `0700`), `undelivered/` Slack summaries waiting for a retry, `run.lock`, first-run marker |
+| `~/.config/secwatch/` | `config.json`, `slack.token`, optional site playbook files in `playbook/`, and your eval cases in `evals/` |
+| `~/.local/state/secwatch/` | `reports/` (mode `0700`), `secwatch.db` incident store (mode `0600`), `undelivered/` Slack summaries waiting for a retry, `run.lock`, first-run marker |
 | `/Users/Shared/secwatch/workspace/` | Isolated agent workspace, reset every run |
 
 ## Requirements
@@ -150,6 +159,13 @@ Commands work from any directory.
 | `secwatch proposals [--days N]` | Lists adaptive query experiments from the last N days of reports (default 14) and which ones are ready to promote. Read-only. | Weekly, or when a report mentions a promising experiment. |
 | `secwatch services [TEXT] [--refresh]` | Lists the production service names Datadog saw in the last 24 hours, with their log sources and volumes. `TEXT` matches anywhere in the name; a value with `*` must match the whole name. The list is saved, and `--refresh` asks Datadog again through an agent run. | To find the names for `--service`. |
 | `secwatch scan --service PATTERN` | Runs one scan of the matching services only, for example `--service 'storefront*' --service image-worker`. A scoped scan keeps its own reports and checkpoint under `scopes/`, so it never moves the checkpoint of the full scan. Slack and the report name the scope. | To look closely at one system, for example after a release. |
+| `secwatch incidents [--all]` | Lists open incidents, most severe first: reference, severity, verified or not, state, age, age of the last new evidence, number of reports and your verdict. `--all` adds closed and expired ones. The first run reads every existing report into the store. | Daily, in place of reading each report's Watchlist. |
+| `secwatch resolve REFERENCE` | Shows one incident: the raw user and account IDs the scans recorded for it, its history of changes, and your verdicts. `REFERENCE` may be any unique part of the name. Identifiers stay on this machine and never appear in a report or in Slack. | When you need the accounts to block or reset. |
+| `secwatch triage REFERENCE attack\|benign\|unsure [--note TEXT]` | Records your verdict. `benign` closes the incident and keeps it out of Slack until its severity rises. Every later scan shows the agent your recent verdicts, so a benign item is not reported again while the behaviour is the same. | After you have looked into an incident. |
+| `secwatch gaps [--days N]` | Lists time that no published report reviewed, for example hours skipped while the machine was off. | After the scanner was down. |
+| `secwatch scan --backfill` | Reviews the oldest gap of the last 7 days, up to `max_window_hours` at a time, as a report of its own. The checkpoint of the regular scan does not move. Run it again until `gaps` is empty. | To close a gap while its logs are still retained. |
+| `secwatch leads [--days N]` | Lists the leads the baselines and rules produced: kind, query or rule, time, observed and usual count, score and key. | To see what the collection run flags, before and after you turn it on for good. |
+| `secwatch eval [CASE] [--report FILE]` | Runs your regression cases: the agent investigates each case's past window through the gate, and the runner checks the draft against the facts you listed. Publishes nothing and posts nothing. Exits `1` when a case fails. With `--report`, judges an existing report and runs no agent. | Before and after you change the playbook, the model or the site notes. |
 | `secwatch schedule install [--interval S]` | Writes `~/Library/LaunchAgents/com.secwatch.scan.plist` and loads it. It runs `secwatch scan` every S seconds (default 3600, at least 600 and longer than the agent timeout) and logs to `~/Library/Logs/secwatch.log`. Running it again replaces the job. | After setup, or to change the interval. |
 | `secwatch schedule stop` | Disables and unloads the job but keeps the plist. It stays stopped across logins and reboots. A scan in progress is terminated, and its window is retried later. | To pause scans. |
 | `secwatch schedule start` | Enables and loads a stopped job. The next scan runs after one interval. | To resume after `stop`. |
@@ -163,6 +179,8 @@ Exit status is `0` on success. On failure the command prints one line to stderr 
 ## Reading results
 
 - **Slack** gets one message per scan: the title (`complete`, `partially reviewed`, `unavailable` or `failed`), the Summary findings, any Coverage issue, where the next scan resumes, and the report path. The Summary carries only verified medium and high findings. When a complete scan has nothing but low or unverified findings, the message says so in one line with their count, and the details stay in the report. A **Gate** section appears when the agent tried a blocked tool. Treat that as a possible prompt-injection signal. Attack-source IPs never appear in Slack; open the report for them.
+- **Incident changes.** The runner tracks each finding across reports by its reference. When a verified medium or high incident opens, reopens, rises in severity or becomes verified, the message lists it under **Incident changes**. With `"slack_mode": "changes"` the runner posts only then, or when a scan is partial, unavailable, skipped time or hit the gate, and otherwise once every 24 hours as a sign of life.
+- **Privacy.** A report never holds emails, credentials or raw IDs. When a draft contains one, the runner replaces it with `[removed]`, publishes the rest and says so under **Privacy**. The IDs you need are kept apart: see `secwatch resolve`.
 - **Slack thread**: right after the main message is delivered, the runner replies in its thread with the report's `## Plain summary`. It is a short, readable note for non-specialists: a bold one-line verdict, numbered security issues with next steps, other (non-security) problems by service, one paragraph covering the areas that looked normal, blind spots, and what is still being watched. Playbook section 9 sets the style. If a report has no such section, or the reply fails, the scan still counts as successful and the log says why.
 - **Reminders are time-boxed.** An unresolved medium or high item is repeated in Slack for 24 hours after its last new evidence. After that it stays only in the report's Watchlist, and it is dropped as `expired unresolved` after 7 days. A new event on the same subject reopens it.
 - **Reports** in `~/.local/state/secwatch/reports/` are named by scan end time in JST, for example `2026-11-28T220609+0900.md`. Each contains Summary, Coverage, Findings, Watchlist, Outstanding coverage and Method state.
@@ -218,6 +236,74 @@ Keep at most three active rules. The runner does not enforce this limit, so chec
 
 Only these two site files can be overridden. `playbook.md` and `run-instructions.md` are the contract between the runner and the agent, so they change only with a new release. Keep `~/.config/secwatch/playbook/` in git (without `slack.token`) so every rule change is reviewed and can be reverted.
 
+## Leads: counts, baselines and rules
+
+Set `"collect": true` to add a collection run before each scan. The runner has no Datadog credentials, so the agent carries the queries: it is told to send a fixed list of `analyze_datadog_logs` calls, and the runner reads the raw results from the agent's stream. Only calls that match the plan exactly, and came back whole, are stored. What the agent says is not used.
+
+The counts become leads in three ways:
+
+| Kind | Meaning |
+| --- | --- |
+| `spike` | A key rose far above its own level at this hour of the week. Two tests must agree: a robust z-score of at least 6, and a rank among its history in the top 3%. |
+| `sustained` | A key stayed above its usual upper range for a whole window, at twice its usual level or more, without a spike. |
+| `novel` | A key that at least a week of history never held, for a query of kind `novel`. |
+| `rule` | One of your correlation rules matched. |
+
+A key needs three hours of history before it can produce a lead, and its baseline sharpens over four weeks. Until then scans simply run without leads, so you can turn collection on and watch `secwatch leads` for a while. Buckets that produced a lead are left out of later baselines. Leads are inputs for the agent, never findings, and a scan without leads still runs every core check.
+
+The queries are in `query-pack.json`. To change them, copy the packaged file to `~/.config/secwatch/playbook/query-pack.json`. Each query counts log events in 5-minute buckets:
+
+```json
+{"id": "signin-by-outcome", "filter": "env:production service:accounts @evt.name:authentication",
+ "keys": ["@evt.outcome", "@network.client.geoip.country.iso_code"],
+ "extra_columns": [{"name": "@evt.outcome", "type": "varchar"},
+                   {"name": "@network.client.geoip.country.iso_code", "type": "varchar"}],
+ "kind": "level", "min": 20}
+```
+
+- `keys`: one to three columns to group by. Every column other than `service`, `status`, `host`, `env` and `version` also needs an `extra_columns` entry.
+- `kind`: `level` for baselines, `novel` for new values. `min`: the smallest count worth a lead.
+- Keep keys low in cardinality (tens to a few hundred values). A result too large to arrive whole is dropped, and `secwatch` logs how many calls stayed uncollected.
+
+Correlation rules go in `~/.config/secwatch/playbook/rules.json`. They follow the shape of Sigma correlation rules and run over the collected counts:
+
+```json
+[
+  {"id": "many-denied", "type": "event_count", "metric": "signin-by-outcome", "where": {"@evt.outcome": ["failure"]},
+   "group_by": ["@network.client.geoip.country.iso_code"], "timespan_minutes": 30, "gte": 200, "generate": false},
+  {"id": "then-accepted", "type": "event_count", "metric": "signin-by-outcome", "where": {"@evt.outcome": ["success"]},
+   "group_by": ["@network.client.geoip.country.iso_code"], "timespan_minutes": 5, "gte": 1, "generate": false},
+  {"id": "denied-then-accepted", "type": "temporal_ordered", "rules": ["many-denied", "then-accepted"], "timespan_minutes": 60}
+]
+```
+
+| Type | Fires when |
+| --- | --- |
+| `event_count` | The events that pass `where`, summed per `group_by` over the time span, reach `gte`. |
+| `value_count` | The number of different values of `distinct`, per `group_by` over the time span, reaches `gte`. |
+| `temporal_ordered` | The first rule fires, and the second fires for the same group within the time span. |
+
+`"generate": false` keeps a rule from producing leads itself, for rules that only feed a sequence.
+
+## Regression cases (evals)
+
+A case is a JSON file in `~/.config/secwatch/evals/`, named in lowercase letters, digits and hyphens. It names a past window and the facts a good report must state. Write one for every real incident, while its logs are still retained, and one for every benign pattern that once caused a false alarm.
+
+```json
+{
+  "window_start_utc": "2026-11-20T02:00:00Z",
+  "window_end_utc": "2026-11-20T03:00:00Z",
+  "services": ["storefront*"],
+  "expect": [{"finding": "coupon", "min_severity": "medium", "verified": true, "mentions": ["accepted", "4,?812"]}],
+  "reject": [{"finding": "health-check", "max_severity": "low"}]
+}
+```
+
+- `expect`: some finding whose heading or text matches the `finding` pattern must be at least `min_severity`, match `verified` when given, and contain every `mentions` pattern. Put values there that only a real query could reveal, such as an exact count, so a guess cannot pass.
+- `reject`: no finding that matches may be above `max_severity`.
+- Patterns are regular expressions, matched without regard to case. The check is done by the runner, not by a model.
+- Each run costs one scan of that window. The draft is kept under `evals/` in the state directory. Once the window has left the log retention, keep judging saved drafts with `--report`.
+
 ## Configuration
 
 `~/.config/secwatch/config.json`:
@@ -234,7 +320,10 @@ Only these two site files can be overridden. `playbook.md` and `run-instructions
 | `claude_model` | no | Claude CLI default | Claude only. A model alias or full name, as `claude --model` accepts. |
 | `datadog_mcp_url` | no | `https://mcp.datadoghq.com/v1/mcp?toolsets=core,security` | Claude only. The MCP URL for your Datadog site. If you change it, run `login --agent claude` again. |
 | `settle_minutes` | no | `5` | 0–30. Each window ends this long before the clock, so late-indexed events are not skipped. |
-| `max_window_hours` | no | `2` | 0–168. When the checkpoint is older than this, the scan reviews only the most recent hours and skips the rest. The skipped interval is never reviewed; Slack and the report name it. `0` removes the limit. Must be longer than the schedule interval. |
+| `max_window_hours` | no | `2` | 0–168. When the checkpoint is older than this, the scan reviews only the most recent hours and skips the rest. Slack and the report name the skipped interval, and `secwatch scan --backfill` reviews it later. `0` removes the limit. Must be longer than the schedule interval. |
+| `collect` | no | `false` | `true` runs the query pack before each scan and gives the agent the resulting leads. See [Leads](#leads-counts-baselines-and-rules). |
+| `collect_model` | no | the scan's model | Model for the collection run. It only relays fixed queries, so a small, fast model is enough. |
+| `slack_mode` | no | `every-scan` | `every-scan` posts one message per scan. `changes` posts only when an incident changes or the scan needs attention, and at least once every 24 hours. |
 | `experiment_interval_hours` | no | `24` | 0–168. The agent may run an adaptive experiment only when no report in that many hours recorded one. `0` allows one in every scan. |
 
 Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
@@ -243,7 +332,7 @@ To allow another Datadog read tool, add it to `READ_TOOLS` in `src/secwatch/gate
 
 ## Changing the schedule
 
-The default runs a scan every hour. Each run reviews everything since the previous checkpoint, up to `max_window_hours` (default 2). Keep the interval shorter than that limit and changing it leaves no gap. A longer interval saves tokens because every run pays a fixed cost (reading the playbook, building the inventory, writing the report), but findings reach Slack later.
+The default runs a scan every hour. Each run reviews everything since the previous checkpoint, up to `max_window_hours` (default 2). Keep the interval shorter than that limit and changing it leaves no gap. When a gap does open, `secwatch gaps` lists it and `secwatch scan --backfill` reviews it. A longer interval saves tokens because every run pays a fixed cost (reading the playbook, building the inventory, writing the report), but findings reach Slack later.
 
 When you change the interval, update these settings together:
 

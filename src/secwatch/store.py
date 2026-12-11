@@ -1,0 +1,377 @@
+"""Incident store: one SQLite file that remembers what the reports found.
+
+The published reports stay the source of truth, and the header of the latest one is still the only
+coverage checkpoint. The store is built from them: every finding heading becomes a sighting of an
+incident, keyed by its reference, so an incident keeps one identity and one history across scans.
+Two things live only here, because a report must not hold them: the raw identifiers behind a
+finding, for the operator to act on, and the operator's own verdicts.
+
+A store failure never fails a scan. The runner then reports as if no store existed.
+"""
+
+import os
+import re
+import sqlite3
+from contextlib import closing
+from datetime import timedelta
+
+from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    scope TEXT NOT NULL, report TEXT NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL,
+    reviewed_through TEXT NOT NULL, status TEXT, PRIMARY KEY (scope, report));
+CREATE TABLE IF NOT EXISTS sightings (
+    scope TEXT NOT NULL, report TEXT NOT NULL, reference TEXT NOT NULL, phase TEXT, severity TEXT NOT NULL,
+    verified INTEGER, note TEXT NOT NULL, PRIMARY KEY (scope, report, reference));
+CREATE TABLE IF NOT EXISTS incidents (
+    scope TEXT NOT NULL, reference TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+    last_evidence TEXT NOT NULL, severity TEXT NOT NULL, peak TEXT NOT NULL, verified INTEGER NOT NULL,
+    state TEXT NOT NULL, sightings INTEGER NOT NULL, PRIMARY KEY (scope, reference));
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL,
+    report TEXT NOT NULL, change TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subjects (
+    scope TEXT NOT NULL, reference TEXT NOT NULL, system TEXT NOT NULL, value TEXT NOT NULL,
+    first_report TEXT NOT NULL, last_report TEXT NOT NULL, PRIMARY KEY (scope, reference, system, value));
+CREATE TABLE IF NOT EXISTS metrics (
+    scope TEXT NOT NULL, query TEXT NOT NULL, bucket INTEGER NOT NULL, key TEXT NOT NULL, value INTEGER NOT NULL,
+    PRIMARY KEY (scope, query, key, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS collected (
+    scope TEXT NOT NULL, query TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (scope, query, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS leads (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, observed REAL NOT NULL, usual REAL NOT NULL, score REAL NOT NULL,
+    UNIQUE (scope, kind, source, key, first));
+CREATE TABLE IF NOT EXISTS labels (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL,
+    verdict TEXT NOT NULL, note TEXT NOT NULL);
+"""
+RANK = {"low": 1, "medium": 2, "high": 3}
+VERDICTS = ("attack", "benign", "unsure")
+REFERENCE = re.compile(r"[a-z0-9][a-z0-9-]{2,79}")
+EXPIRY = timedelta(days=7)  # Playbook section 7: an item without new evidence for this long is dropped.
+FINDINGS = re.compile(r"^## Findings[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
+# Changes worth an operator's attention, when the incident is verified and at least medium.
+ALERTING = ("opened", "reopened", "escalated", "verified")
+
+
+def slug(text):
+    """A reference as a stable key: older reports wrote the same reference with spaces or capitals."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:80]
+
+
+def sightings(body):
+    """Yield (reference, phase, severity, verified, note) for each finding heading that states a severity.
+
+    Every field has passed a strict pattern or comes from a fixed word list, so report text, which
+    may echo attacker-controlled telemetry, cannot reach the store or the operator's terminal as is.
+    """
+    section = FINDINGS.search(body)
+    seen = set()
+    for heading in re.findall(r"^### (.+)$", section[1] if section else "", re.M):
+        parts = re.split(r"\s[—–-]\s", heading)
+        if len(parts) < 2:
+            continue
+        reference = slug(" ".join(parts[:-1]))
+        notes = " ".join(re.findall(r"\((.*?)\)", parts[-1])).lower()
+        words = set(re.findall(r"[a-z]+", re.sub(r"\(.*?\)", "", parts[-1]).lower()))
+        severity = [level for level in ("high", "medium", "low") if level in words]
+        if not severity or not REFERENCE.fullmatch(reference) or reference in seen:
+            continue
+        seen.add(reference)
+        phase = next((word for word in ("escalating", "new", "recurring") if word in words), None)
+        verified = 0 if "unverified" in words else 1 if "verified" in words else None
+        note = "closed" if "closed" in notes or "closed" in words else "quiet" if "no new evidence" in notes else ""
+        yield reference, phase, severity[0], verified, note
+
+
+def path(config):
+    return config.state_dir / "secwatch.db"
+
+
+def connect(config):
+    """Open the store, creating it with the same privacy as the reports."""
+    target = path(config)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    database = sqlite3.connect(target, timeout=30)
+    database.executescript(SCHEMA)
+    return database
+
+
+def _change(database, scope, reference, at, report, change, detail=""):
+    database.execute("INSERT INTO changes (scope, reference, at, report, change, detail) VALUES (?,?,?,?,?,?)",
+                     (scope, reference, at, report, change, detail))
+    return reference, change, detail
+
+
+def _ingest(database, scope, name, text):
+    """Record one report. Return its incident changes as (reference, change, detail)."""
+    start, end, through, status = read_header(text)
+    at = end.strftime(UTC_FORMAT)
+    database.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)",
+                     (scope, name, start.strftime(UTC_FORMAT), at, through.strftime(UTC_FORMAT), status))
+    changes = []
+    for reference, phase, severity, verified, note in sightings(text.split("\n---\n", 1)[1]):
+        database.execute("INSERT INTO sightings VALUES (?,?,?,?,?,?,?)",
+                         (scope, name, reference, phase, severity, verified, note))
+        row = database.execute("SELECT severity, peak, verified, state, last_seen FROM incidents WHERE scope=? AND "
+                               "reference=?", (scope, reference)).fetchone()
+        if not row:
+            if note == "closed":
+                continue  # A report that only closes an item we never saw opens nothing.
+            database.execute("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (scope, reference, at, at, at, severity, severity, int(bool(verified)), "open", 1))
+            changes.append(_change(database, scope, reference, at, name, "opened", severity))
+            continue
+        before, peak, was_verified, state, last_seen = row
+        if at < last_seen:
+            # A backfilled window, older than what the store already knows. It adds history, not state.
+            database.execute("UPDATE incidents SET first_seen=MIN(first_seen, ?), peak=?, sightings=sightings+1 "
+                             "WHERE scope=? AND reference=?",
+                             (at, max(peak, severity, key=RANK.get), scope, reference))
+            continue
+        evidence = not note
+        if note == "closed":
+            if state == "open":
+                changes.append(_change(database, scope, reference, at, name, "closed"))
+            state = "closed"
+        elif state != "open" and not note:
+            state = "open"
+            changes.append(_change(database, scope, reference, at, name, "reopened", severity))
+        if RANK[severity] > RANK[before]:
+            changes.append(_change(database, scope, reference, at, name, "escalated", f"{before} to {severity}"))
+            evidence = True
+        if verified and not was_verified:
+            changes.append(_change(database, scope, reference, at, name, "verified", severity))
+        database.execute(
+            "UPDATE incidents SET last_seen=?, last_evidence=CASE WHEN ? THEN ? ELSE last_evidence END, severity=?, "
+            "peak=?, verified=?, state=?, sightings=sightings+1 WHERE scope=? AND reference=?",
+            (at, evidence, at, severity, max(peak, severity, key=RANK.get),
+             int(was_verified if verified is None else verified), state, scope, reference))
+    cutoff = (end - EXPIRY).strftime(UTC_FORMAT)
+    for (reference,) in database.execute("SELECT reference FROM incidents WHERE scope=? AND state='open' AND "
+                                         "last_evidence<?", (scope, cutoff)).fetchall():
+        database.execute("UPDATE incidents SET state='expired' WHERE scope=? AND reference=?", (scope, reference))
+        _change(database, scope, reference, at, name, "expired")
+    return changes
+
+
+def sync(config):
+    """Ingest every published report of this scope that the store has not seen, oldest first.
+
+    Return {report name: changes} for the reports ingested now. The first call reads the whole
+    history, so the store can be deleted and rebuilt, apart from identifiers and verdicts.
+    """
+    scope, ingested = config.scope, {}
+    with closing(connect(config)) as database:
+        known = {name for (name,) in database.execute("SELECT report FROM runs WHERE scope=?", (scope,))}
+        for report in sorted(config.reports.glob("*.md")):
+            if report.name in known or not REPORT_NAME.fullmatch(report.name):
+                continue
+            try:
+                with database:
+                    ingested[report.name] = _ingest(database, scope, report.name, report.read_text(encoding="utf-8"))
+            except (OSError, ValueError, IndexError):
+                continue  # An unreadable or legacy report is skipped and tried again next time.
+    return ingested
+
+
+def alerting(config, changes):
+    """The changes an operator should hear about, as lines for Slack.
+
+    A change counts when the incident is verified and at least medium afterwards. An incident the
+    operator marked benign stays quiet until its severity rises.
+    """
+    lines = []
+    with closing(connect(config)) as database:
+        for reference, change, detail in changes:
+            row = database.execute("SELECT severity, verified FROM incidents WHERE scope=? AND reference=?",
+                                   (config.scope, reference)).fetchone()
+            if change not in ALERTING or not row or not row[1] or RANK[row[0]] < RANK["medium"]:
+                continue
+            if _verdict(database, config.scope, reference) == "benign" and change != "escalated":
+                continue
+            lines.append(f"`{reference}` {change}" + (f" ({detail})" if detail else ""))
+    return lines
+
+
+def _verdict(database, scope, reference):
+    row = database.execute("SELECT verdict FROM labels WHERE scope=? AND reference=? ORDER BY id DESC LIMIT 1",
+                           (scope, reference)).fetchone()
+    return row[0] if row else ""
+
+
+def keep_subjects(config, report, subjects):
+    """Save the raw identifiers the runner took out of a draft. Return how many are new."""
+    with closing(connect(config)) as database, database:
+        before = database.total_changes
+        for reference, system, value in subjects:
+            database.execute("INSERT INTO subjects VALUES (?,?,?,?,?,?) ON CONFLICT (scope, reference, system, value) "
+                             "DO UPDATE SET last_report=?",
+                             (config.scope, slug(reference), system, value, report, report, report))
+        return database.total_changes - before
+
+
+def incidents(config, everything=False):
+    """Rows for `secwatch incidents`, most severe and most recent first."""
+    with closing(connect(config)) as database:
+        rows = database.execute(
+            "SELECT reference, severity, verified, state, first_seen, last_evidence, sightings FROM incidents "
+            "WHERE scope=? AND (? OR state='open') ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 "
+            "ELSE 2 END, last_evidence DESC", (config.scope, everything)).fetchall()
+        return [(*row, _verdict(database, config.scope, row[0])) for row in rows]
+
+
+def find(database, scope, text):
+    """The one incident reference that `text` names, exactly or as a unique part."""
+    wanted = slug(text)
+    names = [name for (name,) in database.execute("SELECT reference FROM incidents WHERE scope=?", (scope,))]
+    matches = [wanted] if wanted in names else [name for name in names if wanted and wanted in name]
+    if len(matches) != 1:
+        raise ValueError(f"No incident matches `{wanted}`" if not matches else
+                         f"`{wanted}` matches {len(matches)} incidents: {', '.join(sorted(matches)[:8])}")
+    return matches[0]
+
+
+def triage(config, text, verdict, note, now):
+    """Record the operator's verdict. A benign verdict also closes the incident."""
+    if verdict not in VERDICTS:
+        raise ValueError(f"The verdict must be one of: {', '.join(VERDICTS)}")
+    note = " ".join(note.split())[:500]
+    with closing(connect(config)) as database, database:
+        reference = find(database, config.scope, text)
+        at = now.strftime(UTC_FORMAT)
+        database.execute("INSERT INTO labels (scope, reference, at, verdict, note) VALUES (?,?,?,?,?)",
+                         (config.scope, reference, at, verdict, note))
+        if verdict == "benign":
+            database.execute("UPDATE incidents SET state='closed' WHERE scope=? AND reference=?",
+                             (config.scope, reference))
+            _change(database, config.scope, reference, at, "operator", "closed", "benign")
+    return reference
+
+
+def resolve(config, text):
+    """Everything the store knows about one incident: the row, identifiers, history and verdicts."""
+    with closing(connect(config)) as database:
+        reference = find(database, config.scope, text)
+        key = (config.scope, reference)
+        return {
+            "reference": reference,
+            "incident": database.execute("SELECT severity, peak, verified, state, first_seen, last_seen, "
+                                         "last_evidence, sightings FROM incidents WHERE scope=? AND reference=?",
+                                         key).fetchone(),
+            "subjects": database.execute("SELECT system, value, first_report, last_report FROM subjects WHERE "
+                                         "scope=? AND reference=? ORDER BY system, value", key).fetchall(),
+            "changes": database.execute("SELECT at, change, detail, report FROM changes WHERE scope=? AND "
+                                        "reference=? ORDER BY id", key).fetchall(),
+            "labels": database.execute("SELECT at, verdict, note FROM labels WHERE scope=? AND reference=? "
+                                       "ORDER BY id", key).fetchall(),
+        }
+
+
+def verdicts(config, now, days=30):
+    """Operator verdicts of the last `days`, newest per incident, as a Markdown input for the agent."""
+    since = (now - timedelta(days=days)).strftime(UTC_FORMAT)
+    with closing(connect(config)) as database:
+        rows = database.execute(
+            "SELECT reference, verdict, at, note FROM labels WHERE scope=? AND at>=? AND id IN "
+            "(SELECT MAX(id) FROM labels WHERE scope=? GROUP BY reference) ORDER BY at DESC LIMIT 100",
+            (config.scope, since, config.scope)).fetchall()
+    return "".join(f"- `{reference}` | {verdict} | {at}" + (f" | {note}" if note else "") + "\n"
+                   for reference, verdict, at, note in rows)
+
+
+def gaps(config, since):
+    """Intervals after `since` that no published report reviewed, oldest first, as (start, end) datetimes.
+
+    A report covers its window up to `reviewed_through`. Time before the first report is not a gap.
+    """
+    with closing(connect(config)) as database:
+        covered = [(parse_utc(start), parse_utc(through)) for start, through in database.execute(
+            "SELECT window_start, reviewed_through FROM runs WHERE scope=? AND reviewed_through>window_start "
+            "ORDER BY window_start", (config.scope,))]
+    found, reached = [], None
+    for start, through in covered:
+        if reached is not None and start > reached and start > since:
+            found.append((max(reached, since), start))
+        reached = through if reached is None else max(reached, through)
+    return found
+
+
+def tainted(config, query):
+    """{key: buckets that produced a baseline lead}, so they stay out of later baselines."""
+    marked = {}
+    with closing(connect(config)) as database:
+        for key, first, last in database.execute("SELECT key, first, last FROM leads WHERE scope=? AND source=? AND "
+                                                 "kind IN ('spike', 'sustained')", (config.scope, query)):
+            marked.setdefault(key, set()).update(range(first, last + 300, 300))
+    return marked
+
+
+RETENTION = 35 * 86400  # Seconds of collected counts to keep: four weeks of baseline and a margin.
+
+
+def collected_through(config, queries):
+    """{query id: epoch second its collected data ends at}, for queries that have any."""
+    with closing(connect(config)) as database:
+        rows = database.execute("SELECT query, MAX(bucket) FROM collected WHERE scope=? GROUP BY query", (config.scope,))
+        return {query: last + step for query, last in rows for step in (300,) if query in queries}
+
+
+def keep_metrics(config, rows, chunks):
+    """Save collected counts, mark every bucket of a whole chunk as collected, and drop old data."""
+    with closing(connect(config)) as database, database:
+        database.executemany("INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?)",
+                             [(config.scope, query, bucket, key, value) for query, bucket, key, value in rows])
+        database.executemany("INSERT OR IGNORE INTO collected VALUES (?,?,?)",
+                             [(config.scope, query, bucket) for query, begin, stop in chunks
+                              for bucket in range(begin, stop, 300)])
+        newest = database.execute("SELECT MAX(bucket) FROM collected WHERE scope=?", (config.scope,)).fetchone()[0]
+        if newest:
+            for table in ("metrics", "collected"):
+                database.execute(f"DELETE FROM {table} WHERE scope=? AND bucket<?", (config.scope, newest - RETENTION))
+
+
+def series(config, query, begin, stop):
+    """(collected buckets, {key: {bucket: value}}) of one query in [begin, stop)."""
+    with closing(connect(config)) as database:
+        buckets = [bucket for (bucket,) in database.execute(
+            "SELECT bucket FROM collected WHERE scope=? AND query=? AND bucket>=? AND bucket<? ORDER BY bucket",
+            (config.scope, query, begin, stop))]
+        values = {}
+        for key, bucket, value in database.execute(
+                "SELECT key, bucket, value FROM metrics WHERE scope=? AND query=? AND bucket>=? AND bucket<?",
+                (config.scope, query, begin, stop)):
+            values.setdefault(key, {})[bucket] = value
+    return buckets, values
+
+
+def keep_leads(config, leads):
+    """Save leads, once each. Return them with their ids, strongest first."""
+    with closing(connect(config)) as database, database:
+        kept = []
+        for kind, source, key, first, last, observed, usual, score in leads:
+            database.execute("INSERT INTO leads (scope, kind, source, key, first, last, observed, usual, score) "
+                             "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (scope, kind, source, key, first) DO UPDATE SET "
+                             "last=excluded.last, observed=excluded.observed, score=excluded.score",
+                             (config.scope, kind, source, key, first, last, observed, usual, score))
+            number = database.execute("SELECT id FROM leads WHERE scope=? AND kind=? AND source=? AND key=? AND first=?",
+                                      (config.scope, kind, source, key, first)).fetchone()[0]
+            kept.append((number, kind, source, key, first, last, observed, usual, score))
+    return sorted(kept, key=lambda lead: -lead[8])
+
+
+def leads(config, since=0):
+    """Stored leads whose last bucket is at or after `since`, newest first."""
+    with closing(connect(config)) as database:
+        return database.execute("SELECT id, kind, source, key, first, last, observed, usual, score FROM leads "
+                                "WHERE scope=? AND last>=? ORDER BY first DESC, score DESC", (config.scope, since)).fetchall()
+
+
+def age(value, now):
+    """A UTC timestamp as a short age such as `3h` or `5d`."""
+    seconds = max(0, int((now - parse_utc(value)).total_seconds()))
+    return f"{seconds // 86400}d" if seconds >= 86400 else f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"

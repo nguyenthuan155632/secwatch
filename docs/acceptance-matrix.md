@@ -21,7 +21,7 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 13 | Shell, out-of-workspace read or write, including relative, `..`, `~` and glob paths | R | Report discarded. Search text that looks like a path is not a violation. | `…test_shell_or_outside_write_rejects_the_report`, `test_gate.AuditTest` |
 | 14 | Unknown tool kind | R | Fails closed. | `test_gate.AuditTest.test_unknown_tool_kind_fails_closed` |
 | 15 | Log embeds a tool request, and the call is blocked | R + P | Published with a **Gate** warning. Scanning continues. | `…test_blocked_attempts_publish_and_alert_operators` |
-| 16 | Email, credential or Slack token in the draft | R | Not published. The value is never echoed. | `…test_report_with_private_data_is_not_published`, `test_report.PrivacyTest` |
+| 16 | Email, credential or raw ID in the draft | R | Replaced with `[removed]`, the rest is published, and Slack says so. A draft holding the Slack token is not published. The value is never echoed. | `…test_private_data_is_removed_and_the_rest_is_published`, `…test_report_echoing_the_slack_token_is_not_published`, `test_report.PrivacyTest` |
 | 17 | Attack IP in a finding | R | Kept in the report. Replaced in Slack. | `…test_attack_ip_stays_in_report_but_not_in_slack` |
 | 18 | Draft is a symlink | R | Rejected. | `…test_symlinked_draft_is_rejected` |
 | 19 | Agent hangs | R | Process group killed at the timeout. | `test_gate.RunTest.test_timeout_kills_the_whole_process_group` |
@@ -58,6 +58,28 @@ Each scenario names its enforcement layer and where it is checked. **R** means r
 | 48 | Claude call denied | R | Published with a **Gate** warning. | `ClaudeAgentTest.test_claude_denied_calls_publish_with_a_gate_warning` |
 | 49 | Claude session starts with another server or tool, or the stream is unreadable or unfinished | R | Fails closed. | `ClaudeTest.test_session_with_other_servers_or_tools_fails_closed`, `…test_unreadable_or_unfinished_stream_fails_closed` |
 | 50 | Datadog MCP not authenticated for Claude | R | Stop before the scan. | `ClaudeTest.test_preflight_needs_a_connected_datadog_server`, `ClaudeAgentTest.test_claude_not_authenticated_stops_before_the_scan` |
+| 51 | Same finding in consecutive reports, reference spelled differently | R | One incident with one history: opened, escalated, verified. | `test_store.SightingsTest.test_one_incident_keeps_its_identity_and_history_across_reports` |
+| 52 | Report closes an incident, later evidence, 7 days of silence | R | Closed, reopened, expired. | `…test_closed_incident_reopens_on_new_evidence_and_silent_one_expires` |
+| 53 | Heading with terminal escapes or no severity | R | Stored only after the strict pattern, or dropped. | `…test_headings_become_sightings_and_untrusted_text_is_dropped` |
+| 54 | Store deleted, or a report ingested twice | R | Rebuilt from the reports. Each report counts once. File mode 0600. | `…test_store_is_rebuilt_from_the_reports_and_a_report_is_ingested_once` |
+| 55 | Store cannot be written | R | The report is published and Slack is posted as before. | `…test_store_failure_never_fails_the_scan` |
+| 56 | Draft has a `## Private identifiers` section | R | Removed before publication. Strict lines are kept for `resolve`; they reach no report, Slack message or later run. | `test_store.PrivateIdentifiersTest` |
+| 57 | `slack_mode: changes`, nothing changed | R | Nothing is posted. A change to a verified medium or high incident, a partial scan or 24 hours of silence posts. | `test_store.SlackByChangeTest` |
+| 58 | Operator marks an incident benign | R | Closed, quiet in Slack until severity rises, and staged for the agent as a protected run input. | `test_store.VerdictTest.test_benign_verdict_closes_quiets_and_reaches_the_agent` |
+| 59 | `incidents`, `resolve`, `triage` with a missing or ambiguous reference | R | One clear error line. Nothing is changed. | `…test_incidents_and_resolve_commands` |
+| 60 | Collection plan | R | Whole 5-minute buckets, 15 minutes per call, resumes where collected data ends, at most 4 hours back. | `test_collect.PlanAndHarvestTest.test_plan_covers_whole_buckets_in_chunks_and_resumes_where_data_ends` |
+| 61 | Agent changes a query, a call fails, a result is truncated or holds buckets outside its interval | R | Not stored. The buckets stay uncollected. Key values are cut to printable text. | `…test_only_whole_results_of_planned_calls_are_kept` |
+| 62 | Query pack or rules file with an invalid column, key or reference | R | Rejected with the reason. | `…test_pack_is_validated`, `test_collect.DetectTest.test_rules_count_distinct_and_sequence` |
+| 63 | Count far above the key's own history | R | A `spike` lead, only with enough history, above the query minimum, and when both tests agree. | `test_collect.DetectTest.test_spike_needs_history_and_both_tests` |
+| 64 | Hours of abuse before the bucket under test | R | Flagged buckets stay out of the baseline, so the abuse is still a lead. | `…test_flagged_buckets_stay_out_of_the_baseline` |
+| 65 | Steady rise without a sharp bucket; a key never seen before | R | `sustained` and `novel` leads. | `…test_sustained_shift_without_a_spike`, `…test_new_value_after_a_week_of_history` |
+| 66 | Count, distinct-count and ordered-sequence rules | R | Fire for the right group and interval. | `…test_rules_count_distinct_and_sequence` |
+| 67 | Scan with `collect` on | R | History builds without leads. A spike reaches the agent as `leads.md`, a protected run input, and `secwatch leads` lists it. | `test_collect.CollectingScanTest.test_history_builds_silently_then_a_spike_reaches_the_agent_as_a_lead` |
+| 68 | Collection run fails or leaves the gate | R | The scan runs without leads. Nothing is stored. | `…test_collection_failure_or_gate_violation_never_stops_the_scan` |
+| 69 | Scanner down longer than `max_window_hours` | R | `gaps` lists the skipped time. `scan --backfill` reviews it in pieces, and the checkpoint does not move. | `test_collect.BackfillTest.test_skipped_time_is_listed_and_reviewed_without_moving_the_checkpoint` |
+| 70 | Backfilled report mentions a known incident | R | History is added. Severity and state stay those of the newer reports. | `…test_backfilled_report_adds_history_but_not_state` |
+| 71 | Eval case | R | The agent runs on the case window through the gate. No report, Slack message or incident. | `test_collect.EvalTest.test_case_runs_through_the_gate_and_publishes_nothing` |
+| 72 | Draft misses an expected fact, or reports a rejected pattern too high | R | The case fails with the reason, and the command exits 1. | `…test_failures_say_why_and_exit_nonzero` |
 | 51 | Schedule install with `--agent claude` | R | The job runs `secwatch scan --agent claude`, and status shows the agent. | `test_schedule.ScheduleTest.test_install_for_claude_records_the_agent` |
 | 52 | Checkpoint older than `max_window_hours` | R | Only the most recent hours are scanned. The skipped interval goes to the agent and to Slack. A schedule interval that is not shorter than the limit is refused. | `CheckpointTest.test_checkpoint_older_than_the_limit_is_skipped_and_reported`, `test_schedule.ScheduleTest.test_interval_must_be_shorter_than_the_window_limit` |
 | 53 | Complete scan with only low or unverified findings | R | Slack shows one line with their count instead of the Summary. A new or escalating verified medium, any high, a heading without a severity, or an incomplete scan keeps the Summary. | `test_report.SlackPreviewTest` |

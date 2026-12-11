@@ -6,22 +6,31 @@ A failure anywhere before publication leaves the checkpoint unchanged, so the ne
 A Slack failure after publication keeps the message in `undelivered/`, and the next run sends it.
 """
 
+import dataclasses
 import fcntl
 import json
 import os
 import sys
+from collections import namedtuple
 from datetime import datetime, timedelta
+import sqlite3
+import time
 from pathlib import Path
 
-from secwatch import gate, notify, proposals
-from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, scope_line,
-                             slack_summary, thread_summary, validate)
+from secwatch import collect, detect, evals, gate, notify, proposals, store
+from secwatch.config import HEARTBEAT
+from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line,
+                             slack_summary, split_private, thread_summary, validate)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
 # (playbook.md) and the per-run message stay with the package, so the runner and the agent agree on them.
 SITE_FILES = ("datadog-queries.md", "adaptive-rules.md")
+DATA_FILES = ("query-pack.json", "rules.json")  # Site files the runner reads itself. The agent never sees them.
 FIRST_WINDOW = timedelta(hours=1)  # Matches the hourly schedule.
+COLLECT_TIMEOUT = 300  # Seconds. The collection run only relays queries, so a slow one is a stuck one.
+BACKFILL_DAYS = 7  # Older gaps are usually past the log retention, and past the point of acting on them.
+Examined = namedtuple("Examined", "draft subjects removed body through status calls reads blocked")
 
 
 def playbook_files(config):
@@ -55,13 +64,110 @@ def experiment_due(config, end):
     return not config.experiment_hours or not any(proposals.experiments(config.reports, since))
 
 
-def instructions(start, end, previous, budget, experiment=True, gap=None, services=()):
+def operator_verdicts(config, end):
+    """The agent's copy of the operator's verdicts, or {} when there is none or the store cannot be read."""
+    try:
+        lines = store.verdicts(config, end)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not read: {error}", file=sys.stderr)
+        return {}
+    return {gate.VERDICTS: "# Operator verdicts\n\nreference | verdict | decided (UTC) | note\n\n" + lines} if lines else {}
+
+
+def remember(config, target, subjects):
+    """Record the published report in the incident store. Return the Slack lines for its incident changes,
+    or None when the store failed, so the caller reports as if there were no store."""
+    try:
+        if subjects:
+            store.keep_subjects(config, target.name, subjects)
+        return store.alerting(config, store.sync(config).get(target.name, []))
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not updated: {error}", file=sys.stderr)
+        return None
+
+
+def quiet(config, status, changes, notable):
+    """True when `changes` mode should post nothing: a complete scan, no incident change, nothing else
+    to say, and a message already posted within the heartbeat interval."""
+    marker = config.scope_dir / "last-slack"
+    recent = marker.exists() and time.time() - marker.stat().st_mtime < HEARTBEAT
+    return config.slack_mode == "changes" and status == "complete" and changes == [] and not notable and recent
+
+
+def data_file(config, name):
+    """A runner-side site file: the operator's copy, or the packaged default."""
+    override = config.playbook_overrides / name
+    return override if override.is_file() and not override.is_symlink() else PLAYBOOK / name
+
+
+def gather(config, agent, servers, tools, start, end):
+    """Run the query pack through the gate, store the counts and return this window's leads as Markdown.
+
+    Never raises: a failed collection means a scan without leads, and the log says why.
+    """
+    try:
+        queries = collect.load(data_file(config, DATA_FILES[0]))
+        rules = detect.load_rules(data_file(config, DATA_FILES[1]), queries)
+        calls = collect.plan(queries, store.collected_through(config, {query["id"] for query in queries}), start, end)
+        if calls:
+            gate.stage(config.workspace, {}, None, agent.files(servers, tools, Path.home()))
+            model = {"model": config.collect_model, "claude_model": config.collect_model} if config.collect_model else {}
+            stream = gate.run(agent.command(dataclasses.replace(config, **model), collect.prompt(calls), tools),
+                              config.workspace, COLLECT_TIMEOUT)
+            gate.audit(stream, config.workspace, agent)
+            if gate.draft_exists(config.workspace):
+                raise gate.GateError("The collection run wrote a file")
+            rows, chunks, missing = collect.harvest(stream, agent, calls, queries)
+            store.keep_metrics(config, rows, chunks)
+            print(f"Collected {len(chunks)} of {len(calls)} planned queries, {len(rows)} counts"
+                  + (f"; {missing} did not come back whole and stay uncollected" if missing else ""))
+        begin = -(-int(start.timestamp()) // collect.BUCKET) * collect.BUCKET
+        stop = int(end.timestamp()) // collect.BUCKET * collect.BUCKET
+        found = []
+        for query in queries:
+            buckets, values = store.series(config, query["id"], begin - detect.HISTORY, stop)
+            found += (detect.level_leads(query, buckets, values, begin, stop, store.tainted(config, query["id"]))
+                      if query["kind"] == "level" else detect.novel_leads(query, buckets, values, begin, stop))
+        found += detect.rule_leads(rules, queries, lambda name, low, high: store.series(config, name, low, high),
+                                   begin, stop)
+        leads = store.keep_leads(config, found)
+        print(f"Leads: {len(leads)}")
+        return detect.render(leads)
+    except (OSError, ValueError, gate.GateError, sqlite3.Error) as error:
+        print(f"Collection skipped: {error}", file=sys.stderr)
+        return ""
+
+
+def examine(config, start, end, previous, experiment=False, gap=None, collecting=False, verdicts=True):
+    """One gated agent run for a window. Return the validated draft and what the audit saw."""
+    agent = gate.backend(config)
+    servers, tools = agent.preflight(config)
+    leads = gather(config, agent, servers, tools, start, end) if collecting and config.collect else ""
+    inputs = {**agent.files(servers, tools, Path.home()), **(operator_verdicts(config, end) if verdicts else {})}
+    if leads:
+        inputs[gate.LEADS] = ("# Leads\n\nid | kind | query or rule | key | interval (UTC) | observed | usual | score\n\n"
+                              + leads)
+    gate.stage(config.workspace, playbook_files(config), previous, inputs)
+    stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout, experiment, gap,
+                                              config.services, gate.VERDICTS in inputs, bool(leads)), tools)
+    calls, reads, blocked = gate.audit(stream, config.workspace, agent)
+    draft, subjects = split_private(gate.read_draft(config.workspace))
+    draft, removed = redact(draft, runner_secrets(config))
+    body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
+    if through > start and not reads:
+        raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
+    return Examined(draft, subjects, removed, body, through, status, calls, reads, blocked)
+
+
+def instructions(start, end, previous, budget, experiment=True, gap=None, services=(), verdicts=False, leads=False):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
         f"time_budget_minutes: {budget // 60}\nadaptive_experiment: {'allowed' if experiment else 'skip'}\n"
         f"unreviewed_gap: {'/'.join(time.strftime(UTC_FORMAT) for time in gap) if gap else 'none'}\n"
         f"service_scope: {' '.join(services) or 'all'}\n"
+        f"operator_verdicts: {gate.VERDICTS if verdicts else 'none'}\n"
+        f"leads: {gate.LEADS if leads else 'none'}\n"
     )
 
 
@@ -132,6 +238,49 @@ def deliver_held(config):
         print(f"Delivered held Slack summary {path.stem}")
 
 
+def report_path(reports, end):
+    return reports / end.astimezone(JST).strftime("%Y-%m-%dT%H%M%S%z.md")
+
+
+def finish(config, found, target, start, end, gap=None, title=""):
+    """Record a published report, then tell Slack."""
+    print(f"Published {display(target) if config.services else target.name}: {found.status or 'legacy'}, "
+          f"{found.calls} tool calls, {found.reads} Datadog reads, {len(found.blocked)} blocked"
+          + (f" ({', '.join(found.blocked)})" if found.blocked else ""))
+    changes = remember(config, target, found.subjects)
+    message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services)
+    if changes:
+        message += "\n\n*Incident changes*\n" + "\n".join(f"• {line}" for line in changes)
+    if found.removed:
+        print(f"Removed from the report before publishing: {', '.join(found.removed)}")
+        message += (f"\n\n*Privacy*\nThe runner removed values a report must not hold ({', '.join(found.removed)}) "
+                    "and published the rest.")
+    if found.blocked:
+        message += (f"\n\n*Gate*\nBlocked {len(found.blocked)} tool call(s) outside the Datadog read gate "
+                    f"({', '.join(found.blocked)}). Check the reviewed telemetry for prompt-injection content.")
+    if gap:
+        message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
+                    f"{config.max_window // 3600} h old (`max_window_hours`). `secwatch scan --backfill` reviews it.")
+    reply = thread_summary(found.body)
+    if quiet(config, found.status, changes, found.blocked or gap or found.removed or title):
+        print("Slack not posted: no incident changed (slack_mode is `changes`)")
+        return
+    try:
+        deliver(config, message, reply)
+        (config.scope_dir / "last-slack").touch()
+    except (OSError, ValueError, RuntimeError):
+        # The checkpoint has moved on, so this window is never scanned again. Keep its findings.
+        held = private_dir(config.state_dir / "undelivered") / f"{target.stem}.json"
+        write_private(held, json.dumps({"message": message, "reply": reply}))
+        raise
+
+
+def failed(config, start, end, error, what="scan", then="Retries this window."):
+    alert(config, f"*Production security {what} failed*\n_{jst_range(start, end)}_\n"
+          + (f"{scope_line(config.services)}\n" if config.services else "") + "\n"
+          f"*Coverage*\nThe runner could not publish a valid report: {error}\n\n*Next scan*\n{then}")
+
+
 def investigate(config, end):
     reports = private_dir(config.reports)
     previous = latest_report(reports)
@@ -151,7 +300,7 @@ def investigate(config, end):
             pending.replace(first_start)
         start = parse_utc(first_start.read_text().strip())
 
-    target = reports / end.astimezone(JST).strftime("%Y-%m-%dT%H%M%S%z.md")
+    target = report_path(reports, end)
     if end < start:
         raise ValueError("The coverage checkpoint is ahead of the current clock")
     if end == start or (previous and target.name <= previous.name):
@@ -166,45 +315,83 @@ def investigate(config, end):
         print(f"Skipped {gap[0].strftime(UTC_FORMAT)}/{gap[1].strftime(UTC_FORMAT)}: older than max_window_hours")
 
     try:
-        agent = gate.backend(config)
-        servers, tools = agent.preflight(config)
-        gate.stage(config.workspace, playbook_files(config), previous, agent.files(servers, tools, Path.home()))
-        stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout,
-                                                  experiment_due(config, end), gap, config.services), tools)
-        calls, reads, blocked = gate.audit(stream, config.workspace, agent)
-        draft = gate.read_draft(config.workspace)
-        body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
-        if through > start and not reads:
-            raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
-        publish(draft, target)
+        found = examine(config, start, end, previous, experiment_due(config, end), gap, collecting=True)
+        publish(found.draft, target)
     except (OSError, ValueError, gate.GateError) as error:
-        alert(config, f"*Production security scan failed*\n_{jst_range(start, end)}_\n"
-              + (f"{scope_line(config.services)}\n" if config.services else "") + "\n"
-              f"*Coverage*\nThe runner could not publish a valid report: {error}\n\n"
-              "*Next scan*\nRetries this window.")
+        failed(config, start, end, error)
         raise
-
     first_start.unlink(missing_ok=True)
-    print(f"Published {display(target) if config.services else target.name}: {status or 'legacy'}, {calls} tool calls, {reads} Datadog reads, "
-          f"{len(blocked)} blocked" + (f" ({', '.join(blocked)})" if blocked else ""))
-    message = slack_summary(body, start, end, through, status, display(target), config.services)
-    if blocked:
-        message += (f"\n\n*Gate*\nBlocked {len(blocked)} tool call(s) outside the Datadog read gate "
-                    f"({', '.join(blocked)}). Check the reviewed telemetry for prompt-injection content.")
-    if gap:
-        message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
-                    f"{config.max_window // 3600} h old (`max_window_hours`).")
-    reply = thread_summary(body)
+    finish(config, found, target, start, end, gap)
+
+
+def backfill(config, now):
+    """Review the oldest time that an earlier scan skipped, as a report of its own.
+
+    The report is named by its window end, which lies before the latest report, so the coverage
+    checkpoint does not move.
+    """
+    reports = private_dir(config.reports)
+    store.sync(config)
+    gaps = store.gaps(config, now - timedelta(days=BACKFILL_DAYS))
+    if not gaps:
+        print(f"No unreviewed gap in the last {BACKFILL_DAYS} days")
+        return
+    start, end = gaps[0]
+    if config.max_window:
+        end = min(end, start + timedelta(seconds=config.max_window))
+    target = report_path(reports, end)
+    previous = max((path for path in reports.glob("*.md") if REPORT_NAME.fullmatch(path.name) and path.name < target.name),
+                   key=lambda path: path.name, default=None)
     try:
-        deliver(config, message, reply)
-    except (OSError, ValueError, RuntimeError):
-        # The checkpoint has moved on, so this window is never scanned again. Keep its findings.
-        held = private_dir(config.state_dir / "undelivered") / f"{target.stem}.json"
-        write_private(held, json.dumps({"message": message, "reply": reply}))
+        found = examine(config, start, end, previous)
+        publish(found.draft, target)
+    except (OSError, ValueError, gate.GateError) as error:
+        failed(config, start, end, error, "backfill", "Unchanged. Run `secwatch scan --backfill` again to retry.")
         raise
+    finish(config, found, target, start, end, title="_Backfill of time an earlier scan skipped._\n")
+    left = store.gaps(config, now - timedelta(days=BACKFILL_DAYS))
+    print(f"{len(left)} gap(s) left" + (": run `secwatch scan --backfill` again" if left else ""))
 
 
-def run(config):
+def evaluate(config, case):
+    """Run the agent on one eval case and judge the draft. Nothing is published. Return (results, draft path)."""
+    scoped = dataclasses.replace(config, services=case["services"], collect=False)
+    found = examine(scoped, case["start"], case["end"], None, verdicts=False)
+    target = private_dir(config.state_dir / "evals" / case["name"]) / f"{evals.stamp()}.md"
+    write_private(target, found.draft)
+    return evals.judge(found.body, case), target
+
+
+def run_evals(config, name=None, report=None):
+    """Judge every case, or the named one. With `report`, judge that file and run no agent. Return the failures."""
+    chosen = evals.cases(config.config_dir / "evals", name)
+    if report and len(chosen) != 1:
+        raise ValueError("--report judges one case: name it, as in `secwatch eval CASE --report FILE`")
+    failures = 0
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    with (config.state_dir / "run.lock").open("a") as lock:
+        if not report:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("A scan is running. Evals use the same workspace, so try again when it ends.") from None
+        for case in chosen:
+            try:
+                if report:
+                    results, shown = evals.judge(Path(report).read_text(encoding="utf-8").split("\n---\n", 1)[-1], case), report
+                else:
+                    results, shown = evaluate(config, case)
+            except (OSError, ValueError, gate.GateError) as error:
+                results, shown = [(False, f"no valid draft: {error}")], "-"
+            failed_checks = sum(not passed for passed, _ in results)
+            failures += bool(failed_checks)
+            print(f"{'FAIL' if failed_checks else 'PASS'}  {case['name']}  ({len(results) - failed_checks}/{len(results)})  {shown}")
+            for passed, description in results:
+                print(f"      {'ok  ' if passed else 'FAIL'}  {description}")
+    return failures
+
+
+def run(config, backfilling=False):
     config.state_dir.mkdir(parents=True, exist_ok=True)
     with (config.state_dir / "run.lock").open("a") as lock:
         try:
@@ -213,4 +400,5 @@ def run(config):
             print("Previous scan still active")
             return
         deliver_held(config)
-        investigate(config, datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle))
+        now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle)
+        (backfill if backfilling else investigate)(config, now)

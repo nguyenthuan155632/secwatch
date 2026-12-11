@@ -34,6 +34,11 @@ IPV6_CANDIDATE = re.compile(r"(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?!
 THREAD_LIMIT = 3900  # Slack's recommended maximum for message text is 4,000 characters.
 PREVIEW_LIMIT = 1500  # Per section of the main message, which also carries the title, window and path.
 IP_PLACEHOLDER = "[IP in report]"
+REDACTED = "[removed]"
+# The one section that may hold raw identifiers. The runner takes it out before anything is published.
+PRIVATE_SECTION = re.compile(r"^## Private identifiers[ \t]*\n.*?(?=^## |\Z)", re.M | re.S)
+PRIVATE_LINE = re.compile(r"^- `?([A-Za-z0-9][A-Za-z0-9 -]{2,79}?)`? \| ([a-z][a-z0-9_-]{1,39}) \| `?([A-Za-z0-9][A-Za-z0-9._:-]{0,127})`?[ \t]*$",
+                          re.M)
 
 
 def parse_utc(value):
@@ -61,6 +66,32 @@ def privacy_issue(text, secrets=()):
         if pattern.search(text):
             return description
     return None
+
+
+def split_private(report):
+    """Take the `## Private identifiers` section out of a draft. Return (public report, identifiers).
+
+    Identifiers are (reference, id system, value). Only lines in the strict form are kept, and the
+    whole section is removed whatever it holds, so nothing in it reaches the report or Slack.
+    """
+    found = [line for section in PRIVATE_SECTION.findall(report) for line in PRIVATE_LINE.findall(section)]
+    return PRIVATE_SECTION.sub("", report).rstrip("\n") + "\n", found
+
+
+def redact(report, secrets=()):
+    """Replace forbidden values with a placeholder. Return (report, description of each kind removed).
+
+    One stray address or ID should not cost the whole window. A runner secret is different: it can
+    only come from outside the telemetry, so `validate` still refuses such a report.
+    """
+    if any(secret and secret in report for secret in secrets):
+        return report, []
+    removed = []
+    for description, pattern in PRIVATE_DATA:
+        report, count = pattern.subn(REDACTED, report)
+        if count:
+            removed.append(f"{count} × {description.split(' ', 1)[1]}")
+    return report, removed
 
 
 def validate(report, start, end, secrets=(), services=()):

@@ -32,6 +32,8 @@ from pathlib import Path
 DATADOG = "datadog"
 DRAFT = "report.md"
 PREVIOUS = "previous-report.md"
+VERDICTS = "operator-verdicts.md"
+LEADS = "leads.md"
 # Read-only Datadog MCP tools a security scan needs. Anything else the server exposes is denied,
 # including notebook/dashboard writes, code execution, URL fetch and feedback submission.
 READ_TOOLS = frozenset({
@@ -54,7 +56,7 @@ READ_KINDS = {"readToolCall", "grepToolCall", "globToolCall", "lsToolCall"}
 WRITE_KINDS = {"editToolCall", "writeToolCall"}
 # Run inputs the agent must never rewrite. `.cursor/` holds the permissions themselves, and Cursor
 # would also load rules, hooks and MCP servers from it on the next run.
-PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, ".cursorrules", "AGENTS.md")
+PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, VERDICTS, LEADS, ".cursorrules", "AGENTS.md")
 SEARCH_ARGS = ("pattern", "regex", "query")  # Search text, not a location. It may start with "/".
 # Claude CLI: the only built-in tools that exist in the session, and its name for each audit kind.
 CLAUDE_TOOLS = {"Read": "readToolCall", "Grep": "grepToolCall", "Glob": "globToolCall", "Write": "writeToolCall",
@@ -190,6 +192,19 @@ class Cursor:
             yield kinds[0], args, "success" in result
 
     @staticmethod
+    def results(stream):
+        """Yield (tool name, tool arguments, result text) per successful Datadog call."""
+        for event in _events(stream):
+            call = event.get("tool_call") if (event.get("type"), event.get("subtype")) == ("tool_call", "completed") else None
+            body = call.get("mcpToolCall") if isinstance(call, dict) else None
+            args = body.get("args") if isinstance(body, dict) and isinstance(body.get("args"), dict) else {}
+            result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else {}
+            if args.get("serverIdentifier") != DATADOG or "success" not in result:
+                continue
+            nested = next((value for value in args.values() if isinstance(value, dict)), {})
+            yield str(args.get("toolName")), nested, "\n".join(_strings(result["success"]))
+
+    @staticmethod
     def login(config):
         os.execv(str(config.agent), [str(config.agent), "mcp", "login", DATADOG])
 
@@ -279,6 +294,21 @@ class Claude:
         if not finished:
             raise GateError("Claude CLI output ended without a result")
 
+    @classmethod
+    def results(cls, stream):
+        """Yield (tool name, tool arguments, result text) per successful Datadog call."""
+        prefix, uses = f"mcp__{DATADOG}__", {}
+        for event in _events(stream):
+            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            blocks = message.get("content") if isinstance(message.get("content"), list) else []
+            for block in (block for block in blocks if isinstance(block, dict)):
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    uses[block.get("id")] = (block.get("name"), block.get("input"))
+                elif event.get("type") == "user" and block.get("type") == "tool_result" and not block.get("is_error"):
+                    name, args = uses.pop(block.get("tool_use_id"), (None, None))
+                    if isinstance(name, str) and name.startswith(prefix) and isinstance(args, dict):
+                        yield name[len(prefix):], args, "\n".join(_strings(block.get("content")))
+
     @staticmethod
     def _call(name, args):
         if not isinstance(name, str) or not name or not isinstance(args, dict):
@@ -319,6 +349,25 @@ def _require(tools):
 
 def invoke(config, prompt, tools=frozenset()):
     return run(backend(config).command(config, prompt, tools), config.workspace, config.agent_timeout)
+
+
+def draft_exists(workspace):
+    return (Path(workspace) / DRAFT).exists()
+
+
+def _strings(value):
+    """Every string inside a tool result, whatever its nesting."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for key, item in value.items() if key != "type" for text in _strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _strings(item)]
+    return []
+
+
+def results(stream, agent=Cursor):
+    return agent.results(stream)
 
 
 def _inside(path, root):
