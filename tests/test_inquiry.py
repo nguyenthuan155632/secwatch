@@ -56,6 +56,7 @@ class InquiryCase(ScanTestCase):
         clock.start()
         self.addCleanup(clock.stop)
         self.body = self.body.replace("None new.", FINDINGS)
+        self.config = dataclasses.replace(self.config, max_window=2 * 3600)
         self.notes, self.prompts, self.staged = [NOTE], [], []
         real = self.fake_agent
 
@@ -121,7 +122,8 @@ class InvestigateTest(InquiryCase):
         self.assertIn("# Incident `accounts-odd-signin`\n\nseverity medium (peak medium), verified, open", case)
         self.assertIn("Whether pages returned data is unknown.", case)
         self.assertNotIn("storefront-timeouts", case)
-        self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable\n", self.prompts[0])
+        self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable\n"
+                      "look_from: 2026-11-28T12:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n", self.prompts[0])
         self.assertLessEqual(self.timeout, inquiry.TIMEOUT)
         self.assertIn("Investigated accounts-odd-signin: suggested severity low, from Datadog (2 tool calls, 1 Datadog reads)",
                       output.getvalue())
@@ -165,7 +167,7 @@ class InvestigateTest(InquiryCase):
         self.assertIn("| 2026-11-28 12:29:02 | GET /a / 200 |", results)
         for reason in ("athena query refused: more than one statement", "athena query refused: database `elsewhere` is not listed",
                        "insights query refused: log group `/other/group` is not under a listed prefix",
-                       "insights query refused: the time range must be at most 7 days and not in the future"):
+                       "insights query refused: the time range must lie inside 2026-11-28T12:00:00Z to 2026-11-28T14:00:00Z"):
             self.assertIn(reason, results)
         self.assertIn("## Your note so far", self.staged[1][gate.CASE])
         (_, _, severity, sources, _, note), = store.investigations(self.config)
@@ -182,6 +184,20 @@ class InvestigateTest(InquiryCase):
         self.assertEqual([prompt.split("cloud_queries: ")[1].split("\n")[0] for prompt in self.prompts],
                          ["allowed, at most 4", "allowed, at most 4", "done, write the final note"])
         self.assertEqual(self.staged[2][gate.RESULTS].count("## Query 1: athena"), 2)
+
+    def test_wider_look_back_is_only_what_the_operator_asks_for(self):
+        self.with_cloud()
+        self.investigate_at("12:30")
+        early = "\n## Cloud queries\n\n```insights /app/storefront/nginx 2026-11-27T20:00:00Z 2026-11-27T21:00:00Z\nfields @message\n```\n"
+        for hours, ran in ((None, 0), (24, 1)):
+            self.notes, self.prompts, self.aws = [NOTE + early, NOTE], [], []
+            with redirect_stdout(io.StringIO()):
+                inquiry.investigate(self.config, "accounts-odd-signin", NOW, hours=hours)
+            self.assertEqual(sum(call[:2] == ("logs", "start-query") for call in self.aws), ran)
+        self.assertIn("look_from: 2026-11-27T14:00:00Z\n", self.prompts[0])
+        for argv in (["scan", "--hours", "3"], ["investigate", "x", "--hours", "0"], ["investigate", "x", "--hours", "200"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                cli.main(argv)
 
     def test_without_a_cloud_session_the_note_rests_on_datadog(self):
         self.with_cloud(session=False)

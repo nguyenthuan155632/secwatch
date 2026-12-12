@@ -18,10 +18,11 @@ import dataclasses
 import re
 import sqlite3
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from secwatch import cloud, gate, scanner, store
-from secwatch.report import PRIVATE_DATA, REPORT_NAME, redact, without_ips
+from secwatch.report import PRIVATE_DATA, REPORT_NAME, UTC_FORMAT, redact, without_ips
 
 TIMEOUT = 20 * 60  # Seconds for each agent run. A scheduled scan must still fit in the hour.
 SECTION = r"^## {}[ \t]*\n(.*?)(?=^## |\Z)"
@@ -75,13 +76,13 @@ def case(config, known):
     return "\n".join(lines) + "\n"
 
 
-def ask(config, agent, servers, tools, files, queries):
+def ask(config, agent, servers, tools, files, queries, window):
     """One gated agent run. Return (note, tool calls, Datadog reads)."""
     gate.stage(config.workspace, scanner.playbook_files(config), None, {**agent.files(servers, tools, Path.home()), **files})
     named = lambda name: name if name in files else "none"
     prompt = ((scanner.PLAYBOOK / "investigate-instructions.md").read_text(encoding="utf-8")
               + f"\nINVESTIGATION\ncase: {gate.CASE}\ncloud_sources: {named(gate.SOURCES)}\ncloud_results: {named(gate.RESULTS)}\n"
-              f"cloud_queries: {queries}\ndraft_path: {gate.DRAFT}\ntime_budget_minutes: {config.agent_timeout // 60}\n")
+              f"cloud_queries: {queries}\nlook_from: {window[0].strftime(UTC_FORMAT)}\nlook_to: {window[1].strftime(UTC_FORMAT)}\ndraft_path: {gate.DRAFT}\ntime_budget_minutes: {config.agent_timeout // 60}\n")
     stream = gate.invoke(config, prompt, tools)
     calls, reads, _ = gate.audit(stream, config.workspace, agent)
     if not gate.draft_exists(config.workspace):
@@ -93,8 +94,13 @@ def ask(config, agent, servers, tools, files, queries):
     return note, calls, reads
 
 
-def investigate(config, text, now, use_cloud=True):
-    """Investigate one incident and store the note. Return the reference."""
+def investigate(config, text, now, use_cloud=True, hours=None):
+    """Investigate one incident and store the note. Return the reference.
+
+    The agent is told to look no further back than `hours` before `now`: by default the longest
+    window a scan covers, so an investigation costs about what the scan that raised it did.
+    """
+    window = (now - timedelta(hours=hours or max(config.max_window // 3600, 1)), now)
     store.sync(config)
     known = store.resolve(config, text)
     reference = known["reference"]
@@ -105,10 +111,10 @@ def investigate(config, text, now, use_cloud=True):
     files = {gate.CASE: case(config, known)}
     if logs:
         files[gate.SOURCES] = cloud.catalogue(logs)
-    note, calls, reads = ask(config, agent, servers, tools, files, f"allowed, at most {logs['queries']}" if logs else "unavailable")
+    note, calls, reads = ask(config, agent, servers, tools, files, f"allowed, at most {logs['queries']}" if logs else "unavailable", window)
     sources, results = "Datadog", ""
     for left in reversed(range(ROUNDS if logs else 0)):
-        accepted, refused = cloud.requests(part(note, "Cloud queries"), logs, now)
+        accepted, refused = cloud.requests(part(note, "Cloud queries"), logs, *window)
         if not accepted and not refused:
             break
         rows, summary = cloud.evidence(logs, accepted, refused)
@@ -117,7 +123,7 @@ def investigate(config, text, now, use_cloud=True):
         files = {**files, gate.RESULTS: results, gate.CASE: case(config, known) + "\n## Your note so far\n\n" + note}
         try:
             note, more, again = ask(config, agent, servers, tools, files,
-                                    f"allowed, at most {logs['queries']}" if left else "done, write the final note")
+                                    f"allowed, at most {logs['queries']}" if left else "done, write the final note", window)
         except gate.GateError as error:
             print(f"Run after the cloud queries failed, keeping the earlier note: {error}", file=sys.stderr)
             break

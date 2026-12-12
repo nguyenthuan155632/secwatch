@@ -11,8 +11,8 @@ command line session, and only when the query can do nothing but read:
 - Athena: one statement that starts with SELECT or WITH and holds no statement keyword that
   writes, changes or exports, checked outside its string literals. It runs in a database the
   operator listed.
-- CloudWatch Logs Insights: a query on a log group under a prefix the operator listed, over at
-  most seven days. That language cannot write.
+- CloudWatch Logs Insights: a query on a log group under a prefix the operator listed, inside
+  the investigation's look-back window. That language cannot write.
 
 A query is stopped when it has scanned more than `max_scan_gb`, and a note may ask for at most
 `queries` of them per round. Nothing runs unless `cloud_logs` is configured, and without a valid
@@ -23,8 +23,6 @@ import json
 import re
 import subprocess
 import time
-from datetime import timedelta
-
 from secwatch.report import UTC_FORMAT, parse_utc
 
 KEYS = {"aws_profile", "athena_workgroup", "athena_databases", "log_groups", "max_scan_gb", "queries"}
@@ -38,7 +36,6 @@ WRITES = re.compile(r"\b(?:insert|create|drop|alter|unload|msck|delete|update|me
 MAX_STATEMENT = 6000
 MAX_ROWS = 120
 MAX_CELL = 240
-MAX_SPAN = timedelta(days=7)
 MAX_TABLES = 40
 MAX_GROUPS = 80
 POLL_SECONDS = 3
@@ -87,9 +84,12 @@ def readonly(statement):
     return f"it holds the keyword {found[0].upper()}" if found else None
 
 
-def requests(note, cloud, now):
+def requests(note, cloud, since, now):
     """The queries a note asks for. Return (accepted, refused) where accepted holds
-    (kind, target, statement) and refused holds one line of explanation each."""
+    (kind, target, statement) and refused holds one line of explanation each.
+
+    A Logs Insights range must lie between `since` and `now`. An Athena statement carries its own
+    time filter, which is not parsed: the scan limit is what bounds it."""
     accepted, refused = [], []
     for kind, target, statement in REQUEST.findall(note):
         statement, target, reason = statement.strip(), target.strip(), None
@@ -103,8 +103,8 @@ def requests(note, cloud, now):
                 start, end = (parse_utc(word) for word in words[1:3])
                 if len(words) != 3 or not GROUP.fullmatch(words[0]) or not any(words[0].startswith(prefix) for prefix in cloud["log_groups"]):
                     reason = f"log group `{words[0] if words else ''}` is not under a listed prefix"
-                elif not timedelta(0) < end - start <= MAX_SPAN or start > now:
-                    reason = "the time range must be at most 7 days and not in the future"
+                elif not since <= start < end <= now:
+                    reason = f"the time range must lie inside {since.strftime(UTC_FORMAT)} to {now.strftime(UTC_FORMAT)}"
                 else:
                     target = (words[0], start, end)
             except (ValueError, IndexError):

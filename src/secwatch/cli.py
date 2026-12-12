@@ -2,7 +2,7 @@
 
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
-          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | triage --suggest | triage --accept [attack|benign|unsure] | resolve REFERENCE | investigate REFERENCE [--no-cloud]
+          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | triage --suggest | triage --accept [attack|benign|unsure] | resolve REFERENCE | investigate REFERENCE [--hours N] [--no-cloud]
           | scan --backfill [--since DATE] | gaps [--days N] [--dismiss --before DATE | --restore] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open] [--serve]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude] [--no-slack]
@@ -201,6 +201,8 @@ def main(argv=None):
                         help="triage: let the agent suggest a verdict for open incidents nobody has decided")
     parser.add_argument("--accept", nargs="?", const="all", choices=("all", *store.VERDICTS), metavar="VERDICT",
                         help="triage: turn suggested verdicts into verdicts: all, or only `attack`, `benign` or `unsure`")
+    parser.add_argument("--hours", type=int, metavar="N",
+                        help="investigate: look back N hours, 1 to 168, instead of `max_window_hours`")
     parser.add_argument("--no-cloud", action="store_false", dest="cloud",
                         help="investigate: use Datadog only, even when `cloud_logs` is configured")
     parser.add_argument("--no-slack", action="store_false", dest="slack",
@@ -242,6 +244,8 @@ def main(argv=None):
     bulk = args.suggest or args.accept
     if bulk and (args.suggest and args.accept or args.verdict or args.note or args.action):
         parser.error("use `triage --suggest`, or `triage --accept [attack|benign|unsure]`")
+    if args.hours is not None and (args.command != "investigate" or not 1 <= args.hours <= 168):
+        parser.error("--hours applies only to investigate and must be between 1 and 168")
     if not args.cloud and args.command != "investigate":
         parser.error("--no-cloud applies only to investigate")
     if args.command in ("triage", "resolve", "investigate") and not args.action and not bulk:
@@ -300,7 +304,7 @@ def main(argv=None):
         elif args.command == "scan":
             scanner.run(config, args.backfill)
         elif args.command == "investigate":
-            scanner.run(config, investigating=args.action, cloud=args.cloud)
+            scanner.run(config, investigating=args.action, cloud=args.cloud, hours=args.hours)
         elif args.command == "incidents":
             show_incidents(config, args.everything)
         elif args.command == "triage" and args.suggest:
