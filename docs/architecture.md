@@ -124,6 +124,24 @@ Two things shorten triage, and neither decides for the operator.
 - **Suggestions.** `secwatch triage --suggest` is a gated agent run like a scan: same preflight, permissions and audit, and it holds the run lock. Its input is `triage-cases.md`, a protected file with each undecided incident and the latest report text about it. Its only output is the draft, read as lines of `reference | verdict | reason`. The runner keeps a line only when the reference was asked for and the verdict is one of the three words; addresses and private values are removed from the reason. A suggestion is stored apart from verdicts and changes nothing about an incident until the operator accepts it, so text that an attacker planted in telemetry cannot silence an incident by itself.
 - **Buttons.** `secwatch dashboard --serve` serves the page with forms. The server binds `127.0.0.1`, puts a random secret in every path, requires a `Host` header that names it, and refuses a POST whose `Origin` is another site. The page still has no script, and its policy allows forms to this server only. The server writes verdicts and nothing else.
 
+## Investigations
+
+A scan covers an hour of everything and may verify three candidates, so a finding often ends with an open question. An investigation takes one incident and follows it. `secwatch investigate REFERENCE` starts one by hand. With `investigate` set, a scan starts one for each incident it opened, reopened, raised or verified at medium or high, inside the same run lock. A failed investigation never fails the scan.
+
+1. **Case.** The runner writes `investigation-case.md`, a protected input: the incident's state, the identifiers the scans recorded, the operator's verdicts, the latest report sections about it and any earlier note.
+2. **Datadog run.** One agent run through the same gate as a scan, with a 20-minute limit. It writes a note with fixed sections: Conclusion, Severity, Evidence, Open questions, Next steps.
+3. **Cloud logs.** The cloud account keeps logs that Datadog lacks or samples: firewall and load balancer requests, the account's own audit trail, network flows, name lookups, raw container output. An investigation may need any of them, so the agent is not held to a fixed menu. The runner stages a catalogue, `cloud-sources.md`, with the tables and columns of the configured Athena databases and the log groups under the configured prefixes. The note may then hold queries.
+   - The agent never gets cloud access. The runner runs each query with the operator's own `aws` session, which never prompts.
+   - An Athena query must be one statement that starts with `SELECT` or `WITH`, in a listed database, with no keyword that writes, changes or exports outside its string literals.
+   - A Logs Insights query must name a log group under a listed prefix and a range of at most seven days. That language cannot write.
+   - A query is stopped when it scans more than `max_scan_gb`. A note may hold at most `queries` of them.
+   - Results and refusals go back as `cloud-results.md`, another protected input, and the agent runs again. It may ask once more, then it must finish.
+4. **Result.** The note is stored with the incident. `secwatch resolve` prints it and the dashboard lists it. It stays on this machine, so it names the accounts and addresses involved; credentials are still removed. Slack gets the conclusion and the suggested severity, with addresses and private values removed.
+
+Without `cloud_logs` or without a valid session, step 3 is skipped and the note says which sources it used. The suggested severity is advice: the incident keeps the severity the scans gave it.
+
+The agent CLI saves a tool result that is too long for the conversation to a file under its own state directory and tells the agent to search it. The audit accepts a read of that one directory for this workspace, because its content is what the gate already let the agent read. Without this a long trace could not be examined at all.
+
 ## Adaptive improvement
 
 Each experiment ends with a structured `- experiment: <id> | <area> | <result> | <interval>` line in `## Method state`. `secwatch proposals` reads only lines that match a strict pattern. It counts independent wins and marks `lost-coverage` candidates as rejected, so injected report text cannot reach the operator's terminal. An operator promotes a `ready` rule by adding it to `~/.config/secwatch/playbook/adaptive-rules.md`, which replaces the packaged copy, and removes it to roll back. Nothing self-modifies at runtime.

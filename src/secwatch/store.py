@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS dismissed (
 CREATE TABLE IF NOT EXISTS suggestions (
     scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
     PRIMARY KEY (scope, reference));
+CREATE TABLE IF NOT EXISTS investigations (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL, severity TEXT NOT NULL,
+    sources TEXT NOT NULL, conclusion TEXT NOT NULL, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS labels (
     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, reference TEXT NOT NULL, at TEXT NOT NULL,
     verdict TEXT NOT NULL, note TEXT NOT NULL);
@@ -305,6 +308,43 @@ def accept(config, now, reference=None, verdict=None):
     return chosen
 
 
+INVESTIGATE_WITHIN = "-1 day"  # A change older than this no longer starts an investigation by itself.
+
+
+def to_investigate(config, now, limit):
+    """Open incidents that deserve a closer look now, most severe first.
+
+    One qualifies when it is verified and at least medium, the operator has not called it benign,
+    and it was opened, reopened, raised or verified in the last day and not investigated since.
+    """
+    with closing(connect(config)) as database:
+        rows = database.execute(
+            "SELECT i.reference, max(c.at) FROM incidents i JOIN changes c ON c.scope=i.scope AND c.reference=i.reference "
+            "WHERE i.scope=? AND i.state='open' AND i.verified=1 AND i.severity IN ('medium', 'high') "
+            f"AND c.change IN ({','.join('?' * len(ALERTING))}) AND c.at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, ?) "
+            "AND NOT EXISTS (SELECT 1 FROM investigations n WHERE n.scope=i.scope AND n.reference=i.reference AND n.at>=c.at) "
+            "GROUP BY i.reference ORDER BY CASE i.severity WHEN 'high' THEN 0 ELSE 1 END, max(c.at) DESC",
+            (config.scope, *ALERTING, now.strftime(UTC_FORMAT), INVESTIGATE_WITHIN)).fetchall()
+        return [reference for reference, _ in rows if _verdict(database, config.scope, reference) != "benign"][:limit]
+
+
+def keep_investigation(config, reference, now, severity, sources, conclusion, note):
+    with closing(connect(config)) as database, database:
+        database.execute("INSERT INTO investigations (scope, reference, at, severity, sources, conclusion, note) "
+                         "VALUES (?,?,?,?,?,?,?)", (config.scope, reference, now.strftime(UTC_FORMAT), severity,
+                                                    sources, " ".join(conclusion.split())[:600], note))
+
+
+def investigations(config, reference=None, limit=30):
+    """The latest investigation of each incident, newest first, as (reference, at, severity, sources, conclusion, note)."""
+    with closing(connect(config)) as database:
+        return database.execute(
+            "SELECT reference, at, severity, sources, conclusion, note FROM investigations n WHERE scope=? "
+            "AND id=(SELECT max(id) FROM investigations WHERE scope=n.scope AND reference=n.reference) "
+            + ("AND reference=? " if reference else "") + "ORDER BY id DESC LIMIT ?",
+            (config.scope, *((reference,) if reference else ()), limit)).fetchall()
+
+
 def resolve(config, text):
     """Everything the store knows about one incident: the row, identifiers, history and verdicts."""
     with closing(connect(config)) as database:
@@ -321,6 +361,8 @@ def resolve(config, text):
                                         "reference=? ORDER BY id", key).fetchall(),
             "labels": database.execute("SELECT at, verdict, note FROM labels WHERE scope=? AND reference=? "
                                        "ORDER BY id", key).fetchall(),
+            "investigations": database.execute("SELECT at, severity, sources, note FROM investigations WHERE scope=? "
+                                               "AND reference=? ORDER BY id", key).fetchall(),
         }
 
 

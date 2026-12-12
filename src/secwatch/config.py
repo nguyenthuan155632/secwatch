@@ -13,6 +13,8 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from secwatch import cloud
+
 CONFIG_DIR = Path.home() / ".config" / "secwatch"
 DEFAULT_AGENT = Path.home() / ".local" / "bin" / "agent"
 DEFAULT_CLAUDE = Path.home() / ".local" / "bin" / "claude"
@@ -27,7 +29,7 @@ SERVICE_PATTERN = re.compile(r"[A-Za-z0-9*][A-Za-z0-9._*-]{0,99}")  # A Datadog 
 MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
-        "max_window_hours", "slack_mode", "collect", "collect_model"}
+        "max_window_hours", "slack_mode", "collect", "collect_model", "investigate", "cloud_logs"}
 SLACK_MODES = ("every-scan", "changes")
 HEARTBEAT = 24 * 3600  # In `changes` mode a quiet scanner still posts this often, so silence means trouble.
 
@@ -54,6 +56,8 @@ class Config:
     collect: bool = False  # Run the query pack before each scan and give the agent the leads it produces.
     collect_model: str = ""  # Model for the collection run. Empty means the scan's own model.
     slack_mode: str = "every-scan"  # `changes` posts only when an incident changes or the scan needs attention.
+    investigate: int = 0  # Incidents to investigate after each scan: those newly opened or raised at medium or high.
+    cloud_logs: object = None  # Which cloud logs an investigation may query. None means Datadog only.
 
     @property
     def playbook_overrides(self):
@@ -144,6 +148,10 @@ def load(config_dir=CONFIG_DIR, home=None):
     slack_mode = data.get("slack_mode", SLACK_MODES[0])
     if slack_mode not in SLACK_MODES:
         raise ValueError(f"slack_mode must be one of: {', '.join(SLACK_MODES)}")
+    investigate = data.get("investigate", 0)
+    if not isinstance(investigate, int) or isinstance(investigate, bool) or not 0 <= investigate <= 3:
+        raise ValueError("investigate must be an integer between 0 and 3: the incidents to investigate after a scan")
+    cloud_logs = cloud.settings(data.get("cloud_logs"))
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
     if workspace.resolve() == home or home in workspace.resolve().parents:
@@ -168,4 +176,6 @@ def load(config_dir=CONFIG_DIR, home=None):
         slack_mode=slack_mode,
         collect=collect,
         collect_model=collect_model,
+        investigate=investigate,
+        cloud_logs=cloud_logs,
     )

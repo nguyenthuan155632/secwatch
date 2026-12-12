@@ -170,6 +170,19 @@ class ClaudeTest(unittest.TestCase):
             with self.subTest(call=call[0]), self.assertRaisesRegex(gate.GateError, "outside the Datadog read gate"):
                 self.audit(call)
 
+    def test_saved_tool_results_of_this_workspace_may_be_searched(self):
+        store = Path(gate.Claude.spill(os.path.realpath(self.workspace)))
+        self.assertEqual(store.parent, Path.home() / ".claude" / "projects")
+        saved = str(store / "0a1b" / "tool-results" / "mcp-datadog-get_datadog_trace-1.txt")
+        calls, reads, blocked = self.audit(("Grep", {"pattern": "INSERT", "path": saved}, False),
+                                           ("Read", {"file_path": saved}, False))
+        self.assertEqual((calls, reads, blocked), (2, 0, []))
+        for path in (str(store / "0a1b" / "session.jsonl"), str(store.parent / "other-project" / "0a1b" / "tool-results" / "x.txt"),
+                     str(store / "0a1b" / "tool-results" / ".." / ".." / ".." / ".." / "settings.json")):
+            with self.subTest(path=path), self.assertRaisesRegex(gate.GateError, "outside the Datadog read gate"):
+                self.audit(("Read", {"file_path": path}, False))
+        self.assertIsNone(gate.Cursor.spill("/anywhere"))
+
     def test_session_with_other_servers_or_tools_fails_closed(self):
         for session in ({"servers": (("datadog", "connected"), ("sentry", "connected"))},
                         {"tools": ("Read", "Bash")}):

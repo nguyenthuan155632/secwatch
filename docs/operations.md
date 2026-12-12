@@ -70,5 +70,6 @@ Run only one scheduler. The run lock keeps overlapping ticks from both writing.
 - **Read Security Signals:** end the Datadog URL in `~/.cursor/mcp.json` with `?toolsets=core,security`, then run `secwatch doctor`. The count of allowed read tools rises, and the toolset's write tools show up as denied.
 - **Allow another Datadog read tool:** add it to `gate.READ_TOOLS` in a new release and explain why it is read-only.
 - **Rotate the Slack token:** overwrite `slack.token` with `umask 077`, then run `doctor`, which validates it with `auth.test`.
+- **Investigate an incident:** `secwatch investigate REFERENCE --agent claude`. To let scans do it, set `investigate` to 1. For the cloud account's logs, set `cloud_logs` and keep an `aws` session valid for that profile: a session that asks for a code is treated as absent, so sign in before the hours you want covered. Give the profile a role that can only read logs and run queries if you can. Upgrade secwatch before adding either setting, because an older build rejects a configuration key it does not know.
 - **Upgrade:** `pipx upgrade secwatch`, or `pipx install --force <checkout>` from a local checkout. Reports, config and the MCP login are outside the package, so they carry over.
 - **Reset the first window:** delete `first-window-start.utc` only when no report exists yet.

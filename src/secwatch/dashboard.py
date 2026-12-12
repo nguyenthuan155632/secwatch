@@ -247,8 +247,8 @@ def _verdict(reference, verdict, suggested, actions):
             f'<input type="hidden" name="reference" value="{escape(reference)}">{accept}{buttons}</form></td>')
 
 
-def _incident_rows(incidents, now, suggested, actions):
-    most = max((row[6] for row in incidents), default=1)
+def _incident_rows(incidents, now, suggested, actions, looked=None):
+    most, looked = max((row[6] for row in incidents), default=1), looked or {}
     return [
         f'<tr><td><div class="refcell"><span class="dot {escape(severity)}"></span><code>{escape(reference)}</code></div></td>'
         f'<td><span class="chip {escape(severity)}">{escape(severity.capitalize())}</span></td>'
@@ -259,6 +259,9 @@ def _incident_rows(incidents, now, suggested, actions):
         f'{_verdict(reference, verdict, suggested, actions)}</tr>'
         + (f'<tr class="why"><td colspan="{8 if actions else 7}">{escape(suggested[reference][1])}</td></tr>'
            if reference in suggested and not verdict else "")
+        + (f'<tr class="why"><td colspan="{8 if actions else 7}"><a href="#inv-{escape(reference)}">Investigated '
+           f'{escape(store.age(looked[reference][0], now))} ago</a> · suggests {escape(looked[reference][1])} · '
+           f'{escape(looked[reference][2])}</td></tr>' if reference in looked else "")
         for reference, severity, verified, state, first, evidence, count, verdict in incidents]
 
 
@@ -310,6 +313,14 @@ def render(config, now, days=7, actions=""):
     store.sync(config)
     incidents = store.incidents(config)
     suggested = store.suggestions(config)
+    notes = store.investigations(config)
+    looked = {reference: (at, severity, conclusion) for reference, at, severity, _, conclusion, _ in notes}
+    note_entries = [
+        f'<details class="scan" id="inv-{escape(reference)}"><summary><span><code>{escape(reference)}</code></span>'
+        f'<span class="pill">Suggests {escape(severity)}</span></summary><div class="text">'
+        f'{escape(store.age(at, now))} ago · sources: {escape(sources)}{chr(10) * 2}{inline(conclusion)}</div>'
+        f'<details class="full"><summary>Full note</summary><pre>{escape(note)}</pre></details></details>'
+        for reference, at, severity, sources, conclusion, note in notes]
     changes = store.changes(config, since, 14)
     leads = store.leads(config, int(since.timestamp()))
     gaps = store.gaps(config, since)
@@ -411,8 +422,8 @@ def render(config, now, days=7, actions=""):
         f'<p class="sub" style="margin:4px 0 0;font-size:13px">{len(grave)} medium or high · {len(minor)} low-priority</p></div>'
         f'<div class="tabs"><label for="tab-main">Med / High · {len(grave)}</label><label for="tab-low">Low · {len(minor)}</label></div></div>'
         + banner +
-        f'<div class="pane main">{_table(columns, _incident_rows(grave, now, suggested, actions)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
-        f'<div class="pane low">{_table(columns, _incident_rows(minor, now, suggested, actions)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
+        f'<div class="pane main">{_table(columns, _incident_rows(grave, now, suggested, actions, looked)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
+        f'<div class="pane low">{_table(columns, _incident_rows(minor, now, suggested, actions, looked)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
         '<p class="foot">Triage with <code>secwatch triage REFERENCE attack|benign|unsure</code> · '
         'history and identifiers with <code>secwatch resolve REFERENCE</code></p></div>')
 
@@ -487,6 +498,7 @@ def render(config, now, days=7, actions=""):
 {_coverage(scans, gaps, now)}
 <section class="row" style="align-items:flex-start">{incident_card}
 {f'<div class="{"row sidecards" if actions else "col"}" style="flex:1 1 340px">{side}</div>' if side else ''}</section>
+{f'<section class="card" id="investigations"><h2 class="big">Investigations</h2><p class="sub" style="margin:4px 0 16px;font-size:13px">One incident followed in depth, after the scan that raised it. The latest note of each incident.</p>{"".join(note_entries)}</section>' if note_entries else ''}
 {f'<section class="card" style="padding:24px 0 8px"><div style="padding:0 24px 12px"><h2 class="big">Leads</h2><p class="sub" style="margin:4px 0 0;font-size:13px">Where the counts moved against their own history. A lead is a place to look, not a finding.</p></div>{_table(("Id", "Kind", "Query or rule", "From", "Observed", "Usual", "Score", "Key"), lead_rows)}</section>' if lead_rows else ''}
 <section class="row" style="align-items:stretch">
 <div class="card pad" style="flex:1 1 380px"><div class="between" style="margin-bottom:6px"><h2>Incident changes</h2>

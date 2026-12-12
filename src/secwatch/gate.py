@@ -35,6 +35,9 @@ PREVIOUS = "previous-report.md"
 VERDICTS = "operator-verdicts.md"
 LEADS = "leads.md"
 CASES = "triage-cases.md"
+CASE = "investigation-case.md"
+SOURCES = "cloud-sources.md"
+RESULTS = "cloud-results.md"
 # Read-only Datadog MCP tools a security scan needs. Anything else the server exposes is denied,
 # including notebook/dashboard writes, code execution, URL fetch and feedback submission.
 READ_TOOLS = frozenset({
@@ -57,7 +60,7 @@ READ_KINDS = {"readToolCall", "grepToolCall", "globToolCall", "lsToolCall"}
 WRITE_KINDS = {"editToolCall", "writeToolCall"}
 # Run inputs the agent must never rewrite. `.cursor/` holds the permissions themselves, and Cursor
 # would also load rules, hooks and MCP servers from it on the next run.
-PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, VERDICTS, LEADS, CASES, ".cursorrules", "AGENTS.md")
+PROTECTED = (".cursor", ".cursor/**", "playbook/**", PREVIOUS, VERDICTS, LEADS, CASES, CASE, SOURCES, RESULTS, ".cursorrules", "AGENTS.md")
 SEARCH_ARGS = ("pattern", "regex", "query")  # Search text, not a location. It may start with "/".
 # Claude CLI: the only built-in tools that exist in the session, and its name for each audit kind.
 CLAUDE_TOOLS = {"Read": "readToolCall", "Grep": "grepToolCall", "Glob": "globToolCall", "Write": "writeToolCall",
@@ -141,6 +144,10 @@ class Cursor:
 
     kind = "cursor"
     label = "Cursor Agent"
+
+    @staticmethod
+    def spill(root):
+        return None  # This CLI keeps long tool results in the conversation.
 
     @staticmethod
     def binary(config):
@@ -233,6 +240,11 @@ class Claude:
                 "--strict-mcp-config", "--mcp-config", json.dumps(servers), "--tools", ",".join(CLAUDE_TOOLS),
                 "--permission-mode", "dontAsk", "--permission-prompts", "none", "--setting-sources", "",
                 "--no-session-persistence", *model]
+
+    @staticmethod
+    def spill(root):
+        """Where this CLI saves tool results that are too long, for a session in `root`."""
+        return str(Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", root))
 
     @staticmethod
     def _allowed(tools):
@@ -414,13 +426,25 @@ def _paths(value, key=""):
     return [value] if named or value.startswith(("/", "~")) or ".." in value.split("/") else []
 
 
-def _permitted(kind, args, root):
+def _spilled(path, root, spill):
+    """True for a file in the agent CLI's own store of oversized tool results for this workspace.
+
+    A Datadog result that is too long for the conversation is saved there, and the agent is told to
+    search the file. Its content is what the gate already let the agent read.
+    """
+    if not spill:
+        return False
+    real = os.path.realpath(os.path.join(root, os.path.expanduser(path)))
+    return real.startswith(os.path.realpath(spill) + os.sep) and os.path.basename(os.path.dirname(real)) == "tool-results"
+
+
+def _permitted(kind, args, root, spill=None):
     if kind == "mcpToolCall":
         return args.get("serverIdentifier") == DATADOG and args.get("toolName") in READ_TOOLS
     if kind in DISCOVERY_KINDS:
         return True
     if kind in READ_KINDS:
-        return all(_inside(path, root) for path in _paths(args))
+        return all(_inside(path, root) or _spilled(path, root, spill) for path in _paths(args))
     if kind in WRITE_KINDS:
         path = args.get("path")
         return isinstance(path, str) and os.path.realpath(os.path.join(root, path)) == os.path.join(root, DRAFT)
@@ -438,14 +462,14 @@ def audit(stream, workspace, agent=Cursor):
 
     Raise if any call outside the gate succeeded.
     """
-    root = os.path.realpath(workspace)
+    root, spill = os.path.realpath(workspace), agent.spill(os.path.realpath(workspace))
     calls, reads, blocked, violations = 0, 0, set(), set()
     for kind, args, succeeded in agent.calls(stream):
         if kind is None:
             violations.add("unrecognized tool call")
             continue
         calls += 1
-        if _permitted(kind, args, root):
+        if _permitted(kind, args, root, spill):
             reads += kind == "mcpToolCall" and succeeded
             continue
         (violations if succeeded else blocked).add(_name(kind, args))

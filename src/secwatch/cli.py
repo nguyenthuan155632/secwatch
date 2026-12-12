@@ -2,7 +2,7 @@
 
 secwatch [scan [--service PATTERN]... | doctor | login | proposals [--days N]
           | services [TEXT or PATTERN] [--refresh]
-          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | triage --suggest | triage --accept [attack|benign|unsure] | resolve REFERENCE
+          | incidents [--all] | triage REFERENCE attack|benign|unsure [--note TEXT] | triage --suggest | triage --accept [attack|benign|unsure] | resolve REFERENCE | investigate REFERENCE [--no-cloud]
           | scan --backfill [--since DATE] | gaps [--days N] [--dismiss --before DATE | --restore] | leads [--days N] | eval [CASE] [--report FILE] | show [REPORT] | dashboard [--open] [--serve]
           | schedule install [--interval S] | schedule start | schedule stop | schedule status | schedule remove]
          [--agent cursor|claude] [--no-slack]
@@ -92,6 +92,8 @@ def resolve(config, reference):
         print(f"  {at}  {change}" + (f" ({detail})" if detail else "") + f"  {report}")
     for at, verdict, note in found["labels"]:
         print(f"  {at}  verdict {verdict}" + (f": {note}" if note else ""))
+    for at, suggested, sources, note in found["investigations"][-1:]:
+        print(f"\nInvestigation of {at} (suggests {suggested}; sources: {sources})\n\n{note.strip()}")
 
 
 def moment(text):
@@ -174,7 +176,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="secwatch", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="scan",
-                        choices=("scan", "doctor", "login", "proposals", "services", "incidents", "triage",
+                        choices=("scan", "doctor", "login", "proposals", "services", "incidents", "triage", "investigate",
                                  "resolve", "gaps", "leads", "eval", "show", "dashboard", "schedule"),
                         help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
@@ -199,8 +201,10 @@ def main(argv=None):
                         help="triage: let the agent suggest a verdict for open incidents nobody has decided")
     parser.add_argument("--accept", nargs="?", const="all", choices=("all", *store.VERDICTS), metavar="VERDICT",
                         help="triage: turn suggested verdicts into verdicts: all, or only `attack`, `benign` or `unsure`")
+    parser.add_argument("--no-cloud", action="store_false", dest="cloud",
+                        help="investigate: use Datadog only, even when `cloud_logs` is configured")
     parser.add_argument("--no-slack", action="store_false", dest="slack",
-                        help="scan, doctor, schedule install: post nothing to Slack, not even failures. "
+                        help="scan, investigate, doctor, schedule install: post nothing to Slack, not even failures. "
                              "Read results with `secwatch show`")
     parser.add_argument("--backfill", action="store_true",
                         help="scan: review the most recent gap an earlier scan left, without moving the checkpoint")
@@ -238,7 +242,9 @@ def main(argv=None):
     bulk = args.suggest or args.accept
     if bulk and (args.suggest and args.accept or args.verdict or args.note or args.action):
         parser.error("use `triage --suggest`, or `triage --accept [attack|benign|unsure]`")
-    if args.command in ("triage", "resolve") and not args.action and not bulk:
+    if not args.cloud and args.command != "investigate":
+        parser.error("--no-cloud applies only to investigate")
+    if args.command in ("triage", "resolve", "investigate") and not args.action and not bulk:
         parser.error(f"`{args.command}` needs an incident reference (see `secwatch incidents`)")
     if (args.command == "triage" and not bulk) != (args.verdict is not None):
         parser.error("use `triage REFERENCE attack|benign|unsure`")
@@ -258,9 +264,9 @@ def main(argv=None):
         parser.error("--report applies only to eval")
     if args.open_page and args.command != "dashboard":
         parser.error("--open applies only to dashboard")
-    if not args.slack and args.command not in ("scan", "doctor", "schedule"):
-        parser.error("--no-slack applies only to scan, doctor and schedule install")
-    if args.command not in ("schedule", "services", "triage", "resolve", "eval", "show") and args.action is not None:
+    if not args.slack and args.command not in ("scan", "investigate", "doctor", "schedule"):
+        parser.error("--no-slack applies only to scan, investigate, doctor and schedule install")
+    if args.command not in ("schedule", "services", "triage", "resolve", "investigate", "eval", "show") and args.action is not None:
         parser.error(f"`{args.command}` takes no argument `{args.action}`")
     if args.service and args.command not in ("scan", "show", "dashboard"):
         parser.error("--service applies only to scan, show and dashboard")
@@ -293,6 +299,8 @@ def main(argv=None):
                 sys.exit(1)
         elif args.command == "scan":
             scanner.run(config, args.backfill)
+        elif args.command == "investigate":
+            scanner.run(config, investigating=args.action, cloud=args.cloud)
         elif args.command == "incidents":
             show_incidents(config, args.everything)
         elif args.command == "triage" and args.suggest:

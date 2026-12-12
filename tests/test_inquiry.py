@@ -1,0 +1,270 @@
+"""Investigating one incident: the Datadog run, the edge-log lookups and the stored note."""
+
+import dataclasses
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from secwatch import cli, cloud, dashboard, gate, inquiry, scanner, store
+from secwatch.config import load
+from secwatch.report import parse_utc
+from tests.support import ScanTestCase, datadog_call, tool_call
+
+NOW = parse_utc("2026-11-28T14:00:00Z")
+CLOUD = {"aws_profile": "audit", "athena_workgroup": "audit", "athena_databases": ["edge"], "log_groups": ["/app/"]}
+FINDINGS = ("### accounts-odd-signin — new, medium, verified\n\nOne accepted sign-in from a hosting network. "
+            "Whether pages returned data is unknown.\n\n### storefront-timeouts — new, low, unverified\n\nTwo timeouts.")
+NOTE = ("# Investigation: accounts-odd-signin\n\n## Conclusion\nOne client signed in to account 4411 from 203.0.113.7 and "
+        "read one page. Nothing was changed.\n\n## Severity\nlow: a single read, no change.\n\n## Evidence\n"
+        "- Token xoxb-test-token-000000 and password=hunter2hunter2 were in a log line.\n\n## Open questions\n- None.\n\n"
+        "## Next steps\n- Reset the password of account 4411.\n")
+QUERIES = """
+## Cloud queries
+
+```athena edge
+SELECT ip, count(*) AS requests FROM main WHERE date = '2026/11/28' AND uri LIKE '%/update%' GROUP BY 1
+```
+
+```athena edge
+SELECT 1; DROP TABLE main
+```
+
+```athena elsewhere
+SELECT 1
+```
+
+```insights /app/storefront/nginx 2026-11-28T12:00:00Z 2026-11-28T13:00:00Z
+fields @timestamp, @message | filter @message like /203.0.113.7/ | limit 20
+```
+
+```insights /other/group 2026-11-28T12:00:00Z 2026-11-28T13:00:00Z
+fields @message
+```
+
+```insights /app/storefront/nginx 2026-11-01T00:00:00Z 2026-11-28T13:00:00Z
+fields @message
+```
+"""
+
+
+class InquiryCase(ScanTestCase):
+    def setUp(self):
+        super().setUp()
+        clock = patch.object(dashboard, "now", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.body = self.body.replace("None new.", FINDINGS)
+        self.notes, self.prompts, self.staged = [NOTE], [], []
+        real = self.fake_agent
+
+        def agent(command, cwd, timeout):
+            if "INVESTIGATION" not in command[-1]:
+                return real(command, cwd, timeout)
+            self.prompts.append(command[-1].split("INVESTIGATION\n", 1)[1])
+            self.staged.append({path.name: path.read_text() for path in Path(cwd).glob("*.md")})
+            self.timeout = timeout
+            note = self.notes.pop(0) if self.notes else None
+            if note is None:
+                return datadog_call()
+            (Path(cwd) / gate.DRAFT).write_text(note)
+            return "\n".join([datadog_call(), tool_call("editToolCall", {"path": str(Path(cwd) / gate.DRAFT)})])
+        self.agent.side_effect = agent
+        self.aws = []
+
+    def fake_aws(self, settings, *arguments, timeout=60):
+        self.aws.append(arguments)
+        service, action = arguments[:2]
+        if (service, action) == ("sts", "get-caller-identity"):
+            if not self.session:
+                raise cloud.CloudError("session expired")
+            return {}
+        if service == "glue":
+            return {"TableList": [{"Name": "main", "PartitionKeys": [{"Name": "date", "Type": "string"}],
+                                   "Parameters": {"projection.date.format": "yyyy/MM/dd"},
+                                   "StorageDescriptor": {"Columns": [{"Name": "ip", "Type": "string"}, {"Name": "uri", "Type": "string"}]}}]}
+        if action == "describe-log-groups":
+            return {"logGroups": [{"logGroupName": "/app/storefront/nginx"}]}
+        if action == "start-query-execution":
+            return {"QueryExecutionId": "q-1"}
+        if action == "get-query-execution":
+            return {"QueryExecution": {"Status": {"State": self.state}, "Statistics": {"DataScannedInBytes": self.scanned}}}
+        if action == "start-query":
+            return {"queryId": "i-1"}
+        if (service, action) == ("logs", "get-query-results"):
+            return {"status": "Complete", "statistics": {"bytesScanned": 1_000_000},
+                    "results": [[{"field": "@timestamp", "value": "2026-11-28 12:29:02"}, {"field": "@message", "value": "GET /a | 200"},
+                                 {"field": "@ptr", "value": "x"}]]}
+        if action in ("stop-query-execution", "stop-query"):
+            return {}
+        rows = [["ip", "requests"], ["203.0.113.7", "23"]]
+        return {"ResultSet": {"Rows": [{"Data": [{"VarCharValue": cell} for cell in row]} for row in rows]}}
+
+    def with_cloud(self, session=True):
+        self.session, self.state, self.scanned = session, "SUCCEEDED", 2_500_000_000
+        self.config = dataclasses.replace(self.config, cloud_logs=cloud.settings(CLOUD))
+        aws = patch.object(cloud, "_aws", side_effect=self.fake_aws)
+        aws.start()
+        self.addCleanup(aws.stop)
+        sleep = patch.object(cloud.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+
+class InvestigateTest(InquiryCase):
+    def test_datadog_note_is_stored_without_credentials_and_slack_gets_no_address(self):
+        self.investigate_at("12:30")
+        with redirect_stdout(io.StringIO()) as output:
+            inquiry.investigate(self.config, "odd-signin", NOW)
+        case = self.staged[0][gate.CASE]
+        self.assertIn("# Incident `accounts-odd-signin`\n\nseverity medium (peak medium), verified, open", case)
+        self.assertIn("Whether pages returned data is unknown.", case)
+        self.assertNotIn("storefront-timeouts", case)
+        self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable\n", self.prompts[0])
+        self.assertLessEqual(self.timeout, inquiry.TIMEOUT)
+        self.assertIn("Investigated accounts-odd-signin: suggested severity low, from Datadog (2 tool calls, 1 Datadog reads)",
+                      output.getvalue())
+        (reference, at, severity, sources, conclusion, note), = store.investigations(self.config)
+        self.assertEqual((reference, severity, sources), ("accounts-odd-signin", "low", "Datadog"))
+        self.assertIn("account 4411 from 203.0.113.7", note)  # The operator's copy keeps what they need to act.
+        self.assertNotIn("xoxb-test-token", note)
+        self.assertNotIn("hunter2", note)
+        slack = self.slack_text()
+        self.assertIn("*Investigation* `accounts-odd-signin`\n_Reported as medium. The investigation suggests low. "
+                      "Sources: Datadog._", slack)
+        self.assertNotIn("203.0.113.7", slack)
+        html = dashboard.path(self.config).read_text()
+        self.assertIn('<a href="#inv-accounts-odd-signin">Investigated 0m ago</a> · suggests low · One client signed in', html)
+        self.assertIn('<details class="scan" id="inv-accounts-odd-signin">', html)
+        self.assertIn(gate.CASE, gate.PROTECTED)
+        self.assertIn(gate.SOURCES, gate.PROTECTED)
+        self.assertIn(gate.RESULTS, gate.PROTECTED)
+        with patch("secwatch.cli.settings.load", return_value=self.config), redirect_stdout(io.StringIO()) as shown:
+            cli.main(["resolve", "accounts-odd-signin"])
+        self.assertIn("Investigation of 2026-11-28T14:00:00Z (suggests low; sources: Datadog)\n\n# Investigation:", shown.getvalue())
+
+    def test_queries_the_note_asks_for_are_checked_and_run_and_the_next_run_reads_the_results(self):
+        self.with_cloud()
+        self.investigate_at("12:30")
+        self.notes = [NOTE + QUERIES, NOTE.replace("low: a single read", "medium: the same client returned")]
+        with redirect_stdout(io.StringIO()) as output:
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertIn("cloud_sources: cloud-sources.md\ncloud_results: none\ncloud_queries: allowed, at most 4", self.prompts[0])
+        catalogue = self.staged[0][gate.SOURCES]
+        self.assertIn("## Athena database `edge`\n\n- `main` (partitioned by date string, written as yyyy/MM/dd): ip string, uri string", catalogue)
+        self.assertIn("## Log groups under `/app/`\n\n- `/app/storefront/nginx`", catalogue)
+        ran = [call[call.index("--query-string") + 1] for call in self.aws if "--query-string" in call]
+        self.assertEqual(len(ran), 2)  # One Athena query and one Insights query. The other four were refused.
+        self.assertIn("uri LIKE '%/update%'", ran[0])
+        self.assertIn("Cloud logs: 2 of 2 cloud queries ran, 2.5 GB scanned, 4 refused", output.getvalue())
+        results = self.staged[1][gate.RESULTS]
+        self.assertIn("## Query 1: athena `edge`", results)
+        self.assertIn("1 row(s), 2.50 GB scanned.\n\n| ip | requests |\n| --- | --- |\n| 203.0.113.7 | 23 |", results)
+        self.assertIn("## Query 2: insights `/app/storefront/nginx 2026-11-28T12:00:00Z to 2026-11-28T13:00:00Z`", results)
+        self.assertIn("| 2026-11-28 12:29:02 | GET /a / 200 |", results)
+        for reason in ("athena query refused: more than one statement", "athena query refused: database `elsewhere` is not listed",
+                       "insights query refused: log group `/other/group` is not under a listed prefix",
+                       "insights query refused: the time range must be at most 7 days and not in the future"):
+            self.assertIn(reason, results)
+        self.assertIn("## Your note so far", self.staged[1][gate.CASE])
+        (_, _, severity, sources, _, note), = store.investigations(self.config)
+        self.assertEqual((severity, sources), ("medium", "Datadog, cloud logs"))
+        self.assertNotIn("Cloud queries", note)
+
+    def test_agent_may_ask_once_more_and_then_must_finish(self):
+        self.with_cloud()
+        self.investigate_at("12:30")
+        again = "\n## Cloud queries\n\n```athena edge\nSELECT count(*) FROM main WHERE date = '2026/11/28'\n```\n"
+        self.notes = [NOTE + again, NOTE + again, NOTE + again]
+        with redirect_stdout(io.StringIO()):
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertEqual([prompt.split("cloud_queries: ")[1].split("\n")[0] for prompt in self.prompts],
+                         ["allowed, at most 4", "allowed, at most 4", "done, write the final note"])
+        self.assertEqual(self.staged[2][gate.RESULTS].count("## Query 1: athena"), 2)
+
+    def test_without_a_cloud_session_the_note_rests_on_datadog(self):
+        self.with_cloud(session=False)
+        self.investigate_at("12:30")
+        self.notes = [NOTE + QUERIES]
+        with redirect_stdout(io.StringIO()):
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable", self.prompts[0])
+        self.assertEqual([call[:2] for call in self.aws], [("sts", "get-caller-identity")])
+        self.assertEqual(store.investigations(self.config)[0][3], "Datadog")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_run_without_a_usable_note_stores_nothing(self):
+        self.investigate_at("12:30")
+        for note, message in ((None, "ended without writing report.md"), ("# Investigation\n\nNo sections.", "no Conclusion section")):
+            self.notes = [note]
+            with self.assertRaisesRegex(gate.GateError, message):
+                inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertEqual(store.investigations(self.config), [])
+        with self.assertRaises(ValueError):
+            inquiry.investigate(self.config, "no-such-incident", NOW)
+
+
+class AfterScanTest(InquiryCase):
+    def scan(self, clock):
+        with patch("secwatch.scanner.datetime") as moment, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            moment.now.return_value = parse_utc(f"2026-11-28T{clock}:00Z")
+            scanner.run(self.config)
+        return errors.getvalue()
+
+    def test_scan_investigates_a_new_medium_incident_once(self):
+        self.config = dataclasses.replace(self.config, investigate=1)
+        self.scan("12:30")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual([row[0] for row in store.investigations(self.config)], ["accounts-odd-signin"])
+        self.notes = [NOTE]
+        self.scan("13:30")  # The incident recurs without a change, so it is not investigated again.
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_failed_investigation_does_not_fail_the_scan_and_off_is_the_default(self):
+        self.scan("12:30")
+        self.assertEqual(self.prompts, [])
+        self.config = dataclasses.replace(self.config, investigate=1)
+        self.notes = [None]
+        self.body = self.body.replace("new, medium, verified", "escalating, high, verified")
+        errors = self.scan("13:30")
+        self.assertIn("Investigation of accounts-odd-signin failed: The investigation ended without writing report.md", errors)
+        self.assertEqual(len(self.published()), 2)
+
+
+class CloudTest(InquiryCase):
+    def test_only_statements_that_read_are_accepted(self):
+        for statement in ("SELECT 1", "with a as (select 1) select * from a", "SELECT * FROM t WHERE uri LIKE '%/delete%' -- drop",
+                          "SELECT 'it''s; fine' /* insert */ FROM t"):
+            self.assertIsNone(cloud.readonly(statement), statement)
+        for statement, reason in (("SELECT 1; DROP TABLE t", "more than one statement"), ("UNLOAD (SELECT 1) TO 'x'", "does not start"),
+                                  ("CREATE TABLE x AS SELECT 1", "does not start"), ("select 1 from t where a = 'x", "not closed"),
+                                  ("SELECT * FROM (INSERT INTO z VALUES (1))", "keyword INSERT"), ("  ", "does not start")):
+            self.assertIn(reason, cloud.readonly(statement), statement)
+
+    def test_settings_and_commands_are_checked(self):
+        self.assertIsNone(cloud.settings(None))
+        self.assertEqual((cloud.settings(CLOUD)["max_scan_gb"], cloud.settings(CLOUD)["queries"]), (150, 4))
+        for bad in ({**CLOUD, "athena_workgroup": 'x" --'}, {**CLOUD, "queries": 30}, {**CLOUD, "extra": 1}, "main",
+                    {**CLOUD, "athena_databases": [], "log_groups": []}, {**CLOUD, "log_groups": ["a b"]},
+                    {key: value for key, value in CLOUD.items() if key != "aws_profile"}):
+            with self.assertRaises(ValueError):
+                cloud.settings(bad)
+        (self.config.config_dir / "config.json").write_text(json.dumps({"slack_channel": "#c", "investigate": 2, "cloud_logs": CLOUD}))
+        loaded = load(self.config.config_dir, home=self.root)
+        self.assertEqual((loaded.investigate, loaded.cloud_logs["athena_databases"]), (2, ["edge"]))
+        for argv in (["investigate"], ["scan", "--no-cloud"], ["incidents", "x"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                cli.main(argv)
+
+    def test_failed_or_costly_query_is_reported_to_the_agent_and_the_run_goes_on(self):
+        self.with_cloud()
+        self.investigate_at("12:30")
+        one = "\n## Cloud queries\n\n```athena edge\nSELECT count(*) FROM main\n```\n"
+        for state, scanned, message in (("FAILED", 0, "Not run: the query failed"), ("RUNNING", 900_000_000_000, "Not run: stopped after scanning 900 GB, over the limit of 150 GB")):
+            self.state, self.scanned, self.notes, self.staged, self.aws = state, scanned, [NOTE + one, NOTE], [], []
+            with redirect_stdout(io.StringIO()) as output:
+                inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+            self.assertIn(message, self.staged[1][gate.RESULTS])
+            self.assertIn("0 of 1 cloud queries ran", output.getvalue())
+            self.assertEqual("stop-query-execution" in [call[1] for call in self.aws], state == "RUNNING")

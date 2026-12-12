@@ -507,7 +507,7 @@ def show(config, name=None):
         print("\n" + reply)
 
 
-def run(config, backfilling=False, suggesting=False):
+def run(config, backfilling=False, suggesting=False, investigating=None, cloud=True):
     config.state_dir.mkdir(parents=True, exist_ok=True)
     with (config.state_dir / "run.lock").open("a") as lock:
         try:
@@ -517,4 +517,10 @@ def run(config, backfilling=False, suggesting=False):
             return
         deliver_held(config)
         now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle)
+        from secwatch import inquiry  # It imports this module.
+        if investigating:
+            inquiry.investigate(config, investigating, now, cloud)
+            return
         (suggest if suggesting else backfill if backfilling else investigate)(config, now)
+        if config.investigate and not suggesting:
+            inquiry.after_scan(config, datetime.now(UTC).replace(microsecond=0))

@@ -24,6 +24,8 @@ secwatch/
 │   ├── notify.py              Slack delivery
 │   ├── store.py               Incident store (SQLite): identity across reports, identifiers, operator verdicts, counts
 │   ├── serve.py               Local server for the dashboard with triage buttons (127.0.0.1 only)
+│   ├── inquiry.py             Investigation of one incident: Datadog run, cloud queries, stored note
+│   ├── cloud.py               Cloud logs for investigations: catalogue, read-only check, Athena and Logs Insights
 │   ├── dashboard.py           Local results page: one static HTML file built from the store and the reports
 │   ├── collect.py             Collection run: the query pack, sent through the gate and read back from the stream
 │   ├── detect.py              Leads from the counts: baselines, new values, correlation rules
@@ -37,6 +39,7 @@ secwatch/
 │       ├── adaptive-rules.md  Operator-approved query refinements (site file, overridable)
 │       ├── run-instructions.md Per-run message sent to the agent
 │       ├── triage-instructions.md Message for the triage run that suggests verdicts
+│       ├── investigate-instructions.md Message for the investigation run
 │       ├── runbook-leads.md   How the agent works through leads, read only when a run has them
 │       ├── query-pack.json    Count queries of the collection run (site file, overridable; the agent never sees it)
 │       └── rules.json         Correlation rules over the counts (site file, overridable; empty by default)
@@ -180,6 +183,7 @@ Commands work from any directory.
 | `secwatch dashboard --serve [--open]` | Serves the same page on this machine with buttons: **Attack**, **Benign** and **Unsure** on every incident, **Accept** on every suggested verdict, and one button to accept all benign suggestions. It runs until Ctrl-C. It listens on `127.0.0.1` only, its address holds a secret made at startup, and it refuses requests that name another host or come from another site. It records verdicts and does nothing else: no scan, no agent, no Datadog. | To triage in the browser. |
 | `secwatch triage --suggest` | One agent run through the gate that suggests a verdict, with a one-line reason, for up to 25 open incidents that have neither a verdict nor a suggestion. A suggestion decides nothing: the incident stays open and loud until you accept it. Needs `--agent` like a scan. | When untriaged incidents pile up. |
 | `secwatch triage --accept [attack\|benign\|unsure]` | Turns suggestions into verdicts: all of them, or only those of one kind. | To accept suggestions without the browser. |
+| `secwatch investigate REFERENCE [--no-cloud]` | Follows one incident in depth: an agent run through the gate that answers the questions the scans left open. When `cloud_logs` is set, the agent may also ask for queries on the cloud account's logs. The runner checks that each one can only read, runs it, and the agent runs again with the results. The note is stored with the incident and shown by `secwatch resolve` and the dashboard. `--no-cloud` uses Datadog only. Needs `--agent` like a scan. | When a finding ends in "unknown". With `investigate` set, scans do this themselves. |
 | `--no-slack` | Option for `scan`, `doctor` and `schedule install`: nothing is posted to Slack, including failure alerts. Failures still exit `1` and go to the log. `schedule install` writes the choice into the job, and `schedule status` shows it. | While you are trying things out, or when Slack is not where you read results. |
 | `--agent cursor\|claude` | Option for `scan`, `doctor`, `login` and `schedule install`: which agent CLI to use. The default is `cursor`. `schedule install` writes the choice into the job, and `schedule status` shows it. | To run with Claude CLI. |
 | `secwatch --help` | Shows usage. | — |
@@ -334,6 +338,8 @@ A case is a JSON file in `~/.config/secwatch/evals/`, named in lowercase letters
 | `collect` | no | `false` | `true` runs the query pack before each scan and gives the agent the resulting leads. See [Leads](#leads-counts-baselines-and-rules). |
 | `collect_model` | no | the scan's model | Model for the collection run. It only relays fixed queries, so a small, fast model is enough. |
 | `slack_mode` | no | `every-scan` | `every-scan` posts one message per scan. `changes` posts only when an incident changes or the scan needs attention, and at least once every 24 hours. |
+| `investigate` | no | `0` | 0–3. After each scan, investigate up to this many incidents that the scan opened, reopened, raised or verified at medium or high. Each one adds up to 20 minutes per agent run, so keep it at 1 with an hourly schedule. |
+| `cloud_logs` | no | none | Which cloud logs an investigation may query: an object with `aws_profile`, `athena_workgroup`, `athena_databases` (a list), `log_groups` (a list of CloudWatch log group name prefixes), and optionally `max_scan_gb` (default 150, per query) and `queries` (default 4, per round). The runner uses your own `aws` session and never prompts: without a valid session the investigation uses Datadog only. Athena and Logs Insights bill by the bytes scanned. |
 | `experiment_interval_hours` | no | `24` | 0–168. The agent may run an adaptive experiment only when no report in that many hours recorded one. `0` allows one in every scan. |
 
 Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
