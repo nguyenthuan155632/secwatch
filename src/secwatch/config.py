@@ -113,9 +113,33 @@ def read_secret(path):
     return value
 
 
+NOTES = re.compile(r'''("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?\*/|,(?=\s*[}\]])''', re.S)
+
+
+def plain(text):
+    """JSON text without `//` and `/* */` comments and without a comma before a closing bracket.
+
+    Strings are kept as they are, so `https://` in a value is not a comment. A comma is dropped
+    only when nothing but space follows it before the bracket.
+    """
+    blank = lambda found: found[1] or "\n" * found[0].count("\n") or " "  # Line numbers in an error stay right.
+    return NOTES.sub(blank, NOTES.sub(blank, text))  # Twice: a comma before a comment is seen once the comment is gone.
+
+
+def settings_file(config_dir):
+    """`config.jsonc` when it exists, otherwise `config.json`. Both accept comments. Having both is an error."""
+    named = [config_dir / name for name in ("config.jsonc", "config.json") if (config_dir / name).exists()]
+    if len(named) > 1:
+        raise ValueError(f"Keep one of {named[0]} and {named[1]}, not both")
+    return named[0] if named else config_dir / "config.json"
+
+
 def load(config_dir=CONFIG_DIR, home=None):
-    path = config_dir / "config.json"
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    path = settings_file(config_dir)
+    try:
+        data = json.loads(plain(path.read_text(encoding="utf-8"))) if path.exists() else {}
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path} is not valid JSON, line {error.lineno}: {error.msg}") from error
     if not isinstance(data, dict) or data.keys() - KEYS:
         raise ValueError(f"{path} accepts only: {', '.join(sorted(KEYS))}")
     channel = data.get("slack_channel")

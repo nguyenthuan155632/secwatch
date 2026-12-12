@@ -80,6 +80,38 @@ class ConfigTest(unittest.TestCase):
             config.read_secret(link)
 
 
+class CommentTest(unittest.TestCase):
+    TEXT = """{
+  // Where reports go.
+  "slack_channel": "#alerts",   // a trailing note
+  "datadog_mcp_url": "https://mcp.example.com/v1/mcp",  /* the // in the URL stays */
+  /* A block
+     over two lines. */
+  "investigate": 2,  // comma before a comment, then the end
+}
+"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+
+    def test_comments_and_a_trailing_comma_are_accepted_in_either_file_name(self):
+        for name in ("config.json", "config.jsonc"):
+            (self.root / name).write_text(self.TEXT)
+            loaded = config.load(self.root, home=self.root)
+            self.assertEqual((loaded.slack_channel, loaded.datadog_mcp_url, loaded.investigate),
+                             ("#alerts", "https://mcp.example.com/v1/mcp", 2))
+            (self.root / name).unlink()
+        self.assertEqual(json.loads(config.plain('{"a": "x // y, /* z */", "b": [1, 2,], }')), {"a": "x // y, /* z */", "b": [1, 2]})
+
+    def test_both_files_or_broken_text_are_refused_with_the_place(self):
+        (self.root / "config.jsonc").write_text(self.TEXT.replace('"investigate": 2,', '"investigate": 2 "x"'))
+        with self.assertRaisesRegex(ValueError, r"config\.jsonc is not valid JSON, line 7"):
+            config.load(self.root, home=self.root)
+        (self.root / "config.json").write_text(self.TEXT)
+        with self.assertRaisesRegex(ValueError, "Keep one of"):
+            config.load(self.root, home=self.root)
+
+
 class NotifyTest(unittest.TestCase):
     def test_transient_failure_is_retried_once(self):
         responses = [OSError("reset"), io.BytesIO(b'{"ok":true}')]

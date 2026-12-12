@@ -320,7 +320,7 @@ A case is a JSON file in `~/.config/secwatch/evals/`, named in lowercase letters
 
 ## Configuration
 
-`~/.config/secwatch/config.json`:
+`~/.config/secwatch/config.json`, or `config.jsonc` in the same directory (keep one, not both). Either may hold `//` and `/* */` comments and a comma before a closing bracket, so you can note why a value is what it is:
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
