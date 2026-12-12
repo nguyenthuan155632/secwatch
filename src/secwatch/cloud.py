@@ -13,6 +13,8 @@ command line session, and only when the query can do nothing but read:
   operator listed.
 - CloudWatch Logs Insights: a query on a log group under a prefix the operator listed, inside
   the investigation's look-back window. That language cannot write.
+- CloudTrail event history and GuardDuty findings: one fixed lookup each, by one attribute and a
+  time range inside the window. They are API reads that the account is not billed for.
 
 A query is stopped when it has scanned more than `max_scan_gb`, and a note may ask for at most
 `queries` of them per round. Nothing runs unless `cloud_logs` is configured, and without a valid
@@ -25,10 +27,16 @@ import subprocess
 import time
 from secwatch.report import UTC_FORMAT, parse_utc
 
-KEYS = {"aws_profile", "athena_workgroup", "athena_databases", "log_groups", "max_scan_gb", "queries"}
+KEYS = {"aws_profile", "athena_workgroup", "athena_databases", "log_groups", "cloudtrail", "guardduty", "regions",
+        "max_scan_gb", "queries"}
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 GROUP = re.compile(r"/?[A-Za-z0-9_./-]{1,256}")
-REQUEST = re.compile(r"^```(athena|insights)[ \t]+([^\n`]+)\n(.*?)^```[ \t]*$", re.M | re.S)
+REQUEST = re.compile(r"^```(athena|insights|cloudtrail|guardduty)[ \t]+([^\n`]+)\n(.*?)^```[ \t]*$", re.M | re.S)
+ATTRIBUTE = re.compile(r"(EventName|Username|ResourceName|EventSource|AccessKeyId|EventId|ReadOnly|ResourceType)=([\w.:/@+*-]{1,200})")
+REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d")
+HEADINGS = {"insights": "insights <log group> <from UTC> <to UTC>",
+            "cloudtrail": "cloudtrail <attribute>=<value> <from UTC> <to UTC> [region]",
+            "guardduty": "guardduty <from UTC> <to UTC> [region]"}
 LITERAL = re.compile(r"'(?:[^']|'')*'")
 COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
 WRITES = re.compile(r"\b(?:insert|create|drop|alter|unload|msck|delete|update|merge|grant|revoke|call|execute|prepare|"
@@ -38,12 +46,17 @@ MAX_ROWS = 120
 MAX_CELL = 240
 MAX_TABLES = 40
 MAX_GROUPS = 80
+MAX_FINDINGS = 50  # The most the service returns in one read.
 POLL_SECONDS = 3
 QUERY_TIMEOUT = 300
 
 
 class CloudError(RuntimeError):
     """The cloud logs could not be read."""
+
+
+class Refused(ValueError):
+    """A query the note asked for may not run."""
 
 
 def settings(data):
@@ -63,14 +76,20 @@ def settings(data):
         raise ValueError("cloud_logs.athena_databases must be a list of at most 20 database names")
     if not isinstance(groups, list) or len(groups) > 20 or not all(isinstance(name, str) and GROUP.fullmatch(name) for name in groups):
         raise ValueError("cloud_logs.log_groups must be a list of at most 20 log group name prefixes")
-    if not databases and not groups:
-        raise ValueError("cloud_logs needs athena_databases or log_groups")
+    regions = data.get("regions", [])
+    if not isinstance(regions, list) or len(regions) > 6 or not all(isinstance(name, str) and REGION.fullmatch(name) for name in regions):
+        raise ValueError("cloud_logs.regions must be a list of at most 6 region names")
+    switches = {key: data.get(key, False) for key in ("cloudtrail", "guardduty")}
+    if not all(isinstance(value, bool) for value in switches.values()):
+        raise ValueError("cloud_logs.cloudtrail and cloud_logs.guardduty must be true or false")
+    if not databases and not groups and not any(switches.values()):
+        raise ValueError("cloud_logs needs athena_databases, log_groups, cloudtrail or guardduty")
     limits = {}
     for key, default, most in (("max_scan_gb", 150, 5000), ("queries", 4, 8)):
         limits[key] = data.get(key, default)
         if not isinstance(limits[key], int) or isinstance(limits[key], bool) or not 1 <= limits[key] <= most:
             raise ValueError(f"cloud_logs.{key} must be an integer between 1 and {most}")
-    return {**data, "athena_databases": databases, "log_groups": groups, **limits}
+    return {**data, "athena_databases": databases, "log_groups": groups, "regions": regions, **switches, **limits}
 
 
 def readonly(statement):
@@ -86,44 +105,77 @@ def readonly(statement):
     return f"it holds the keyword {found[0].upper()}" if found else None
 
 
+def _span(start, end, since, now):
+    start, end = parse_utc(start), parse_utc(end)
+    if not since <= start < end <= now:
+        raise Refused(f"the time range must lie inside {since.strftime(UTC_FORMAT)} to {now.strftime(UTC_FORMAT)}")
+    return start, end
+
+
+def _region(cloud, words):
+    """The region a heading names, or None for the profile's own. It must be one the operator listed."""
+    if words and words[0] not in cloud["regions"]:
+        raise Refused(f"region `{words[0]}` is not listed")
+    return words[0] if words else None
+
+
+def _target(kind, heading, statement, cloud, since, now):
+    """What one request names, checked. Raise Refused with the reason when it may not run."""
+    words = heading.split()
+    if kind in ("athena", "insights") and (not statement or len(statement) > MAX_STATEMENT):
+        raise Refused("the query is empty or too long")
+    if kind == "athena":
+        if heading not in cloud["athena_databases"]:
+            raise Refused(f"database `{heading}` is not listed")
+        reason = readonly(statement)
+        if reason:
+            raise Refused(reason)
+        return heading
+    if kind == "insights":
+        if len(words) != 3:
+            raise ValueError(heading)
+        if not GROUP.fullmatch(words[0]) or not any(words[0].startswith(prefix) for prefix in cloud["log_groups"]):
+            raise Refused(f"log group `{words[0]}` is not under a listed prefix")
+        return (words[0], *_span(words[1], words[2], since, now))
+    if not cloud[kind]:
+        raise Refused(f"`{kind}` is not turned on in cloud_logs")
+    if kind == "cloudtrail":
+        found = ATTRIBUTE.fullmatch(words[0]) if len(words) in (3, 4) else None
+        if not found:
+            raise ValueError(heading)
+        return (found[1], found[2], *_span(words[1], words[2], since, now), _region(cloud, words[3:]))
+    if len(words) not in (2, 3):
+        raise ValueError(heading)
+    return (*_span(words[0], words[1], since, now), _region(cloud, words[2:]))
+
+
 def requests(note, cloud, since, now):
     """The queries a note asks for. Return (accepted, refused) where accepted holds
     (kind, target, statement) and refused holds one line of explanation each.
 
-    A Logs Insights range must lie between `since` and `now`. An Athena statement carries its own
-    time filter, which is not parsed: the scan limit is what bounds it."""
+    A time range must lie between `since` and `now`. An Athena statement carries its own time
+    filter, which is not parsed: the scan limit is what bounds it."""
     accepted, refused = [], []
-    for kind, target, statement in REQUEST.findall(note):
-        statement, target, reason = statement.strip(), target.strip(), None
-        if not statement or len(statement) > MAX_STATEMENT:
-            reason = "the query is empty or too long"
-        elif kind == "athena":
-            reason = (f"database `{target}` is not listed" if target not in cloud["athena_databases"] else readonly(statement))
-        else:
-            words = target.split()
-            try:
-                start, end = (parse_utc(word) for word in words[1:3])
-                if len(words) != 3 or not GROUP.fullmatch(words[0]) or not any(words[0].startswith(prefix) for prefix in cloud["log_groups"]):
-                    reason = f"log group `{words[0] if words else ''}` is not under a listed prefix"
-                elif not since <= start < end <= now:
-                    reason = f"the time range must lie inside {since.strftime(UTC_FORMAT)} to {now.strftime(UTC_FORMAT)}"
-                else:
-                    target = (words[0], start, end)
-            except (ValueError, IndexError):
-                reason = "the heading must be: insights <log group> <from UTC> <to UTC>"
-        if reason:
+    for kind, heading, statement in REQUEST.findall(note):
+        try:
+            target = _target(kind, heading.strip(), statement.strip(), cloud, since, now)
+        except Refused as reason:
             refused.append(f"{kind} query refused: {reason}")
-        elif len(accepted) >= cloud["queries"]:
-            refused.append(f"{kind} query refused: only {cloud['queries']} queries per round")
+        except (ValueError, IndexError):
+            refused.append(f"{kind} query refused: the heading must be: {HEADINGS[kind]}")
         else:
-            accepted.append((kind, target, statement))
+            if len(accepted) >= cloud["queries"]:
+                refused.append(f"{kind} query refused: only {cloud['queries']} queries per round")
+            else:
+                accepted.append((kind, target, statement.strip()))
     return accepted, refused
 
 
-def _aws(cloud, *arguments, timeout=60):
+def _aws(cloud, *arguments, timeout=60, region=None):
     """Run one `aws` command with the configured profile. It never prompts: without a session it fails."""
     try:
-        done = subprocess.run(["aws", *arguments, "--profile", cloud["aws_profile"], "--output", "json", "--no-cli-pager"],
+        done = subprocess.run(["aws", *arguments, "--profile", cloud["aws_profile"], "--output", "json", "--no-cli-pager",
+                               *(["--region", region] if region else [])],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise CloudError(f"the aws command did not run ({type(error).__name__})") from error
@@ -167,6 +219,23 @@ def catalogue(cloud):
             lines += [f"- `{group['logGroupName']}`" for group in groups] or ["None."]
         except (CloudError, ValueError) as error:
             lines.append(f"Not readable: {error}")
+        lines.append("")
+    places = "the profile's own region" + "".join(f", `{name}`" for name in cloud["regions"])
+    if cloud["cloudtrail"]:
+        lines += ["## CloudTrail event history", "", "Who did what on the cloud account itself: sign-ins, and calls that create, change or delete "
+                  "a resource. Not the reads and writes of data. One lookup takes one attribute: EventName, Username, ResourceName, EventSource, "
+                  "AccessKeyId, EventId, ReadOnly or ResourceType. `ReadOnly=false` lists every change, but the applications' own routine calls fill its "
+                  f"{MAX_ROWS} rows, so name the service (`EventSource=iam.amazonaws.com`) or the call (`EventName=ConsoleLogin`) when you can. Events of account-wide services such as "
+                  f"identity management are kept in `us-east-1`. Regions: {places}.", ""]
+    if cloud["guardduty"]:
+        lines += ["## GuardDuty findings", ""]
+        for name in (None, *cloud["regions"]):
+            try:
+                on = bool(_aws(cloud, "guardduty", "list-detectors", region=name).get("DetectorIds"))
+                lines.append(f"- {name or 'the profile region'}: " + ("the account's own threat findings, by the time they were last updated."
+                                                                        if on else "not turned on."))
+            except (CloudError, ValueError) as error:
+                lines.append(f"- {name or 'the profile region'}: not readable: {error}")
         lines.append("")
     return "\n".join(lines)
 
@@ -220,6 +289,55 @@ def insights(cloud, group, start, end, statement, sleep=time.sleep):
     return [header, *([record.get(field, "") for field in header] for record in records)], scanned
 
 
+def trail(cloud, key, value, start, end, region=None):
+    """Look up CloudTrail events by one attribute. Return (rows with the header first, 0 bytes billed)."""
+    events = _aws(cloud, "cloudtrail", "lookup-events", "--lookup-attributes", json.dumps([{"AttributeKey": key, "AttributeValue": value}]),
+                  "--start-time", start.strftime(UTC_FORMAT), "--end-time", end.strftime(UTC_FORMAT), "--max-items", str(MAX_ROWS),
+                  region=region).get("Events", [])
+    rows = [["time", "event", "service", "user", "from address", "agent", "error", "region", "resources"]]
+    for event in events:
+        try:
+            detail = json.loads(event.get("CloudTrailEvent") or "{}")
+        except ValueError:
+            detail = {}
+        rows.append([detail.get("eventTime", ""), event.get("EventName", ""), event.get("EventSource", ""), event.get("Username", ""),
+                     detail.get("sourceIPAddress", ""), detail.get("userAgent", ""), detail.get("errorCode", ""), detail.get("awsRegion", ""),
+                     ", ".join(str(item.get("ResourceName", "")) for item in event.get("Resources", [])[:5])])
+    return rows, 0
+
+
+def findings(cloud, start, end, region=None):
+    """Read GuardDuty findings last updated in a time range. Return (rows with the header first, 0 bytes billed)."""
+    detectors = _aws(cloud, "guardduty", "list-detectors", region=region).get("DetectorIds", [])
+    if not detectors:
+        raise CloudError("GuardDuty is not turned on in this region")
+    between = {"GreaterThanOrEqual": int(start.timestamp() * 1000), "LessThanOrEqual": int(end.timestamp() * 1000)}
+    found = _aws(cloud, "guardduty", "list-findings", "--detector-id", detectors[0], "--finding-criteria",
+                 json.dumps({"Criterion": {"updatedAt": between}}), "--max-items", str(MAX_FINDINGS), region=region).get("FindingIds", [])
+    details = _aws(cloud, "guardduty", "get-findings", "--detector-id", detectors[0], "--finding-ids", *found,
+                   region=region).get("Findings", []) if found else []
+    rows = [["updated", "severity", "type", "title", "resource", "count", "first seen", "region"]]
+    for item in sorted(details, key=lambda item: -float(item.get("Severity") or 0)):
+        service = item.get("Service") or {}
+        rows.append([item.get("UpdatedAt", ""), item.get("Severity", ""), item.get("Type", ""), item.get("Title", ""),
+                     (item.get("Resource") or {}).get("ResourceType", ""), service.get("Count", ""), service.get("EventFirstSeen", ""),
+                     item.get("Region", "")])
+    return rows, 0
+
+
+RUNNERS = {"athena": lambda cloud, target, statement, sleep: athena(cloud, target, statement, sleep),
+           "insights": lambda cloud, target, statement, sleep: insights(cloud, *target, statement, sleep),
+           "cloudtrail": lambda cloud, target, statement, sleep: trail(cloud, *target),
+           "guardduty": lambda cloud, target, statement, sleep: findings(cloud, *target)}
+
+
+def _where(target):
+    """One line that names what a query read."""
+    if isinstance(target, str):
+        return target
+    return " ".join(part.strftime(UTC_FORMAT) if hasattr(part, "strftime") else str(part) for part in target if part is not None)
+
+
 def _table(rows):
     if len(rows) < 2:
         return "No row matched."
@@ -232,10 +350,9 @@ def evidence(cloud, accepted, refused, sleep=time.sleep):
     """Run the accepted queries. Return (a Markdown file with every result or error, a summary line)."""
     parts, ran, scanned_all = ["# Cloud query results", "", f"At most {MAX_ROWS} rows per query are shown. Times are UTC.", ""], 0, 0
     for number, (kind, target, statement) in enumerate(accepted, 1):
-        where = target if kind == "athena" else f"{target[0]} {target[1].strftime(UTC_FORMAT)} to {target[2].strftime(UTC_FORMAT)}"
-        parts += [f"## Query {number}: {kind} `{where}`", "", "```", statement, "```", ""]
+        parts += [f"## Query {number}: {kind} `{_where(target)}`", "", *(["```", statement, "```", ""] if statement else [])]
         try:
-            rows, scanned = athena(cloud, target, statement, sleep) if kind == "athena" else insights(cloud, *target, statement, sleep)
+            rows, scanned = RUNNERS[kind](cloud, target, statement, sleep)
             ran, scanned_all = ran + 1, scanned_all + scanned
             parts += [f"{max(len(rows) - 1, 0)} row(s), {scanned / 1e9:.2f} GB scanned.", "", _table(rows), ""]
         except (CloudError, ValueError, KeyError) as error:

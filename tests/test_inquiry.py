@@ -74,8 +74,8 @@ class InquiryCase(ScanTestCase):
         self.agent.side_effect = agent
         self.aws = []
 
-    def fake_aws(self, settings, *arguments, timeout=60):
-        self.aws.append(arguments)
+    def fake_aws(self, settings, *arguments, timeout=60, region=None):
+        self.aws.append((*arguments, *(["--region", region] if region else [])))
         service, action = arguments[:2]
         if (service, action) == ("sts", "get-caller-identity"):
             if not self.session:
@@ -97,6 +97,18 @@ class InquiryCase(ScanTestCase):
             return {"status": "Complete", "statistics": {"bytesScanned": 1_000_000},
                     "results": [[{"field": "@timestamp", "value": "2026-11-28 12:29:02"}, {"field": "@message", "value": "GET /a | 200"},
                                  {"field": "@ptr", "value": "x"}]]}
+        if action == "lookup-events":
+            detail = {"eventTime": "2026-11-28T12:40:00Z", "sourceIPAddress": "203.0.113.7", "userAgent": "console", "awsRegion": "us-east-1"}
+            return {"Events": [{"EventName": "CreateAccessKey", "EventSource": "iam.example.com", "Username": "deploy",
+                                "Resources": [{"ResourceName": "deploy"}], "CloudTrailEvent": json.dumps(detail)}]}
+        if action == "list-detectors":
+            return {"DetectorIds": ["d-1"] if region != "us-east-1" else []}
+        if action == "list-findings":
+            return {"FindingIds": ["f-1", "f-2"]}
+        if action == "get-findings":
+            return {"Findings": [{"UpdatedAt": "2026-11-28T12:50:00Z", "Severity": 2, "Type": "Recon:Probe", "Title": "A probe"},
+                                 {"UpdatedAt": "2026-11-28T12:45:00Z", "Severity": 8, "Type": "UnauthorizedAccess:Key", "Title": "Key used elsewhere",
+                                  "Resource": {"ResourceType": "AccessKey"}, "Service": {"Count": 3}}]}
         if action in ("stop-query-execution", "stop-query"):
             return {}
         rows = [["ip", "requests"], ["203.0.113.7", "23"]]
@@ -163,7 +175,7 @@ class InvestigateTest(InquiryCase):
         results = self.staged[1][gate.RESULTS]
         self.assertIn("## Query 1: athena `edge`", results)
         self.assertIn("1 row(s), 2.50 GB scanned.\n\n| ip | requests |\n| --- | --- |\n| 203.0.113.7 | 23 |", results)
-        self.assertIn("## Query 2: insights `/app/storefront/nginx 2026-11-28T12:00:00Z to 2026-11-28T13:00:00Z`", results)
+        self.assertIn("## Query 2: insights `/app/storefront/nginx 2026-11-28T12:00:00Z 2026-11-28T13:00:00Z`", results)
         self.assertIn("| 2026-11-28 12:29:02 | GET /a / 200 |", results)
         for reason in ("athena query refused: more than one statement", "athena query refused: database `elsewhere` is not listed",
                        "insights query refused: log group `/other/group` is not under a listed prefix",
@@ -246,6 +258,68 @@ class AfterScanTest(InquiryCase):
         errors = self.scan("13:30")
         self.assertIn("Investigation of accounts-odd-signin failed: The investigation ended without writing report.md", errors)
         self.assertEqual(len(self.published()), 2)
+
+
+class FreeSourcesTest(InquiryCase):
+    ASKS = """
+## Cloud queries
+
+```cloudtrail ReadOnly=false 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z us-east-1
+```
+
+```guardduty 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z
+```
+
+```guardduty 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z us-east-1
+```
+
+```cloudtrail ReadOnly=false 2026-11-20T12:00:00Z 2026-11-28T14:00:00Z
+```
+
+```cloudtrail Anything=x 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z
+```
+
+```cloudtrail ReadOnly=false 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z eu-west-1
+```
+"""
+
+    def test_account_events_and_threat_findings_are_looked_up_without_a_billed_query(self):
+        self.with_cloud()
+        self.config = dataclasses.replace(self.config, cloud_logs=cloud.settings(
+            {"aws_profile": "audit", "cloudtrail": True, "guardduty": True, "regions": ["us-east-1"], "queries": 6}))
+        self.investigate_at("12:30")
+        self.notes = [NOTE + self.ASKS, NOTE]
+        with redirect_stdout(io.StringIO()) as output:
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        catalogue = self.staged[0][gate.SOURCES]
+        self.assertIn("## CloudTrail event history", catalogue)
+        self.assertIn("- the profile region: the account's own threat findings", catalogue)
+        self.assertIn("- us-east-1: not turned on.", catalogue)
+        self.assertNotIn("glue", [call[0] for call in self.aws])
+        lookup, = [call for call in self.aws if call[1] == "lookup-events"]
+        self.assertEqual(json.loads(lookup[lookup.index("--lookup-attributes") + 1]), [{"AttributeKey": "ReadOnly", "AttributeValue": "false"}])
+        self.assertEqual(lookup[-2:], ("--region", "us-east-1"))
+        results = self.staged[1][gate.RESULTS]
+        self.assertIn("## Query 1: cloudtrail `ReadOnly false 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z us-east-1`", results)
+        self.assertIn("| 2026-11-28T12:40:00Z | CreateAccessKey | iam.example.com | deploy | 203.0.113.7 | console |  | us-east-1 | deploy |", results)
+        self.assertLess(results.index("Key used elsewhere"), results.index("A probe"))  # Most severe first.
+        self.assertIn("Not run: GuardDuty is not turned on in this region", results)
+        for reason in ("cloudtrail query refused: the time range must lie inside",
+                       "cloudtrail query refused: the heading must be: cloudtrail <attribute>=<value> <from UTC> <to UTC> [region]",
+                       "cloudtrail query refused: region `eu-west-1` is not listed"):
+            self.assertIn(reason, results)
+        self.assertIn("2 of 3 cloud queries ran, 0.0 GB scanned, 3 refused", output.getvalue())
+
+    def test_a_source_that_is_not_turned_on_is_refused(self):
+        self.with_cloud()
+        accepted, refused = cloud.requests(self.ASKS, self.config.cloud_logs, NOW.replace(hour=12), NOW)
+        self.assertEqual(accepted, [])
+        self.assertIn("cloudtrail query refused: `cloudtrail` is not turned on in cloud_logs", refused)
+        self.assertIn("guardduty query refused: `guardduty` is not turned on in cloud_logs", refused)
+        for bad in ({"aws_profile": "audit", "cloudtrail": "yes"}, {"aws_profile": "audit", "cloudtrail": True, "regions": ["x; y"]},
+                    {"aws_profile": "audit"}):
+            with self.assertRaises(ValueError):
+                cloud.settings(bad)
 
 
 class CloudTest(InquiryCase):

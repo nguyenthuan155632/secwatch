@@ -20,7 +20,7 @@ The file named by `case` holds the incident: what the scans reported, the identi
 
 Datadog does not hold everything. The cloud account keeps its own logs, and `cloud_sources` lists the ones you may query: typically the firewall's requests with the client address and connection fingerprint, the load balancer's requests with status and bytes sent, the audit trail of the account itself, network flows, name lookups and raw container output.
 
-When `cloud_queries` says `allowed`, you may ask the runner to run queries. Ask only when a result would settle an open question that Datadog cannot. Put each query in its own fenced block under `## Cloud queries`, with one of these two headings:
+When `cloud_queries` says `allowed`, you may ask the runner to run queries. Ask only when a result would settle an open question that Datadog cannot. Put each query in its own fenced block under `## Cloud queries`, with one of the headings below. Use only the kinds that `cloud_sources` lists:
 
 ````
 ```athena <database from cloud_sources>
@@ -33,7 +33,15 @@ GROUP BY 1 ORDER BY 2 DESC LIMIT 50
 ```insights <log group from cloud_sources> 2026-01-15T03:00:00Z 2026-01-15T04:00:00Z
 fields @timestamp, @message | filter @message like /203.0.113.7/ | sort @timestamp | limit 100
 ```
+
+```cloudtrail ReadOnly=false 2026-01-15T03:00:00Z 2026-01-15T04:00:00Z
+```
+
+```guardduty 2026-01-15T03:00:00Z 2026-01-15T04:00:00Z
+```
 ````
+
+- `cloudtrail` and `guardduty` take no query text. A `cloudtrail` block looks up the account's own events by one attribute, and a `guardduty` block lists the account's threat findings updated in the range. Both may end with a region that `cloud_sources` lists. They cost nothing, so prefer them when the question is about the cloud account itself: a new access key, a changed firewall rule or security group, a sign-in to the console.
 
 - An Athena query is one SELECT (or WITH ... SELECT). The runner refuses anything that could write.
 - Always filter on the partition columns the catalogue names and on the time, so that only `look_from` to `look_to` is read. A Logs Insights range outside that limit is refused. The logs are large, a query that scans too much is stopped, and scanned bytes cost money.
