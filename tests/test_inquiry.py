@@ -261,7 +261,9 @@ class CloudTest(InquiryCase):
     def test_settings_and_commands_are_checked(self):
         self.assertIsNone(cloud.settings(None))
         self.assertEqual((cloud.settings(CLOUD)["max_scan_gb"], cloud.settings(CLOUD)["queries"]), (150, 4))
-        for bad in ({**CLOUD, "athena_workgroup": 'x" --'}, {**CLOUD, "queries": 30}, {**CLOUD, "extra": 1}, "main",
+        only_groups = cloud.settings({"aws_profile": "audit", "log_groups": ["/app/"]})
+        self.assertEqual((only_groups["athena_databases"], only_groups["log_groups"]), ([], ["/app/"]))
+        for bad in ({**CLOUD, "athena_workgroup": 'x" --'}, {"aws_profile": "audit", "athena_databases": ["edge"]}, {**CLOUD, "queries": 30}, {**CLOUD, "extra": 1}, "main",
                     {**CLOUD, "athena_databases": [], "log_groups": []}, {**CLOUD, "log_groups": ["a b"]},
                     {key: value for key, value in CLOUD.items() if key != "aws_profile"}):
             with self.assertRaises(ValueError):

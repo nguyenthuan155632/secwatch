@@ -53,6 +53,8 @@ def settings(data):
     if not isinstance(data, dict) or set(data) - KEYS:
         raise ValueError(f"cloud_logs must be an object with only: {', '.join(sorted(KEYS))}")
     for key in ("aws_profile", "athena_workgroup"):
+        if key == "athena_workgroup" and key not in data and not data.get("athena_databases"):
+            continue  # Only Athena needs a workgroup.
         if not isinstance(data.get(key), str) or not NAME.fullmatch(data[key]):
             raise ValueError(f"cloud_logs.{key} must be a name of letters, digits, `_`, `.` or `-`")
     databases, groups = data.get("athena_databases", []), data.get("log_groups", [])
