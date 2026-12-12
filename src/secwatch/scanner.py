@@ -180,9 +180,14 @@ def alert(config, message):
     if not config.slack:
         return  # The caller raises the error, which the command prints and the log keeps.
     try:
-        notify.post(config.slack_token(), config.slack_channel, message)
+        notify.post(config.slack_token(), config.slack_channel, message, hide=models(config))
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Slack alert not delivered: {error}", file=sys.stderr)
+
+
+def models(config):
+    """Model names from the configuration. Slack never shows them."""
+    return tuple(name for name in (config.model, config.claude_model, config.collect_model) if name)
 
 
 def runner_secrets(config):
@@ -218,13 +223,13 @@ def private_dir(path):
 def deliver(config, message, reply):
     """Post the main message, then the plain summary in its thread."""
     token = config.slack_token()
-    ts = notify.post(token, config.slack_channel, message)
+    ts = notify.post(token, config.slack_channel, message, hide=models(config))
     if not reply or not ts:
         print("Thread reply skipped: " + ("no Plain summary section" if not reply else "Slack returned no ts"))
         return
     try:
         # Supplementary: the report and the main message are already delivered.
-        notify.post(token, config.slack_channel, reply, thread_ts=ts)
+        notify.post(token, config.slack_channel, reply, thread_ts=ts, hide=models(config))
     except (OSError, RuntimeError) as error:
         print(f"Thread summary not delivered: {error}", file=sys.stderr)
 
@@ -291,9 +296,12 @@ def finish(config, found, target, start, end, gap=None, title=""):
 
 
 def failed(config, start, end, error, what="scan", then="Retries this window."):
+    # Slack gets the runner's own reason. The agent's closing words are free text, so they stay in the
+    # scan log, and `notify.post` removes the name of the agent CLI and the model from what is left.
+    reason = str(error).split(" Its closing message:")[0].split(" The agent's reason:")[0]
     alert(config, f"*Production security {what} failed*\n_{jst_range(start, end)}_\n"
           + (f"{scope_line(config.services)}\n" if config.services else "") + "\n"
-          f"*Coverage*\nThe runner could not publish a valid report: {error}\n\n*Next scan*\n{then}")
+          f"*Coverage*\nThe runner could not publish a valid report: {reason}\n\n*Next scan*\n{then}")
 
 
 def investigate(config, end):

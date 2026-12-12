@@ -1,6 +1,7 @@
 """Slack delivery. The runner is the only Slack sender; the agent never sees the token."""
 
 import json
+import re
 import time
 from html import escape
 from urllib.parse import urlencode
@@ -29,10 +30,25 @@ def _call(method, token, fields, attempts, backoff, action):
         time.sleep(backoff)
 
 
-def post(token, channel, message, thread_ts=None, attempts=2, backoff=5):
+# Hard rule: nothing posted to Slack says which agent CLI or model runs the scan. `post` is the only
+# sender, and it rewrites every message, whoever built it. The names of crawlers that a finding may
+# quote, which continue with a letter, digit or hyphen, are left alone.
+COMMAND = re.compile(r"`?\bsecwatch (?:login|doctor|scan|schedule install)\b[^`\n]*--agent[ =]\w+`?")
+TOOLING = re.compile(r"--agent[ =]\w+|\b(?:Claude|Cursor|Anthropic)(?: (?:CLI|Code|Agent))?(?![\w-])|\bcursor-agent\b")
+
+
+def neutral(message, hide=()):
+    """The message without the name of the agent CLI, its vendor or a model in `hide`."""
+    message = TOOLING.sub("the scanner", COMMAND.sub("the scanner's own command", message))
+    for word in sorted({word for word in hide if len(word) > 2}, key=len, reverse=True):
+        message = re.sub(rf"(?<![\w-]){re.escape(word)}(?![\w-])", "the model", message, flags=re.I)
+    return message
+
+
+def post(token, channel, message, thread_ts=None, attempts=2, backoff=5, hide=()):
     """Post a message and return its `ts`, so a follow-up can be posted in its thread."""
     fields = {
-        "channel": channel, "text": escape(message, quote=False),
+        "channel": channel, "text": escape(neutral(message, hide), quote=False),
         "unfurl_links": "false", "unfurl_media": "false",
     }
     if thread_ts:

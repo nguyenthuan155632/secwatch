@@ -367,6 +367,7 @@ class ClaudeAgentTest(ScanTestCase):
         self.assertTrue(message.endswith("x…"))
         self.assertLess(len(message), 600)
         self.assertEqual(self.published(), [])
+        self.assertTrue(self.slack_text().split("\n\n*Next scan*")[0].endswith("1 tool calls and 1 Datadog reads."))
         self.assertEqual(gate.closing(datadog_call()), "none")
         self.assertEqual(gate.closing(json.dumps({"type": "result", "subtype": "error_max_turns"})), "error_max_turns, no text")
 
@@ -385,6 +386,9 @@ class ClaudeAgentTest(ScanTestCase):
             with self.assertRaisesRegex(gate.GateError, "secwatch login --agent claude"):
                 self.investigate_at("12:30")
         self.assertFalse(self.published())
+        # The operator's terminal names the agent. Slack never does.
+        self.assertIn("Datadog MCP status is `needs-auth` for the scanner. Run the scanner's own command", self.slack_text())
+        self.assertNotIn("claude", self.slack_text().lower())
 
 
 class DeliveryTest(ScanTestCase):

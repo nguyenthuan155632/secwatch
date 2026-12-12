@@ -1,3 +1,3 @@
 """secwatch: scheduled production security scan through a single, audited Datadog MCP gate."""
 
-__version__ = "1.8.1"
+__version__ = "1.8.2"

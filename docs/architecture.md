@@ -83,6 +83,7 @@ Any single layer blocks shell, other MCP servers and file escapes. All three mus
   - the report contains no credentials, emails, raw IDs or the Slack token.
 - Before validation the runner removes the `## Private identifiers` section, then replaces any remaining email, credential or raw ID with `[removed]` and reports the count in Slack. One stray value no longer costs the window. A draft that holds the Slack token is still refused, because that value cannot come from telemetry.
 - Attack-source IPs may appear in the detailed report, but are replaced in the Slack preview.
+- Slack never says which agent CLI or model runs the scan. `notify.post` is the only sender, and it rewrites every message: the agent's name, its vendor, a configured model name and a command with `--agent` become neutral words. A failure notice carries the runner's own reason and never the agent's closing words. The full text stays in the scan log.
 
 ## Incident store
 

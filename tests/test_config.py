@@ -1,6 +1,7 @@
 """Operator configuration, secret handling and Slack retry."""
 
 import io
+from urllib.parse import parse_qs
 import json
 import os
 import tempfile
@@ -85,6 +86,18 @@ class NotifyTest(unittest.TestCase):
         with patch("secwatch.notify.urlopen", side_effect=responses) as slack, patch("secwatch.notify.time.sleep"):
             notify.post("token", "#c", "hello")
         self.assertEqual(slack.call_count, 2)
+
+    def test_no_slack_message_names_the_agent_or_a_model(self):
+        sent = []
+        reply = lambda request, **kw: sent.append(parse_qs(request.data.decode())["text"][0]) or io.BytesIO(b'{"ok":true,"ts":"1.0"}')
+        with patch("secwatch.notify.urlopen", side_effect=reply):
+            notify.post("token", "#c", "Datadog MCP status is `pending` for Claude CLI. Run `secwatch login --agent claude`. "
+                        "Cursor Agent and cursor-agent failed; Anthropic said so; model grok-4-fast, opus. "
+                        "Crawlers ClaudeBot, Claude-User and anthropic-ai read pages with a database cursor; magnum opus-like.",
+                        hide=("grok-4-fast", "opus", ""))
+        self.assertEqual(sent, ["Datadog MCP status is `pending` for the scanner. Run the scanner's own command. "
+                                "the scanner and the scanner failed; the scanner said so; model the model, the model. "
+                                "Crawlers ClaudeBot, Claude-User and anthropic-ai read pages with a database cursor; magnum opus-like."])
 
     def test_permanent_failure_is_not_retried(self):
         with patch("secwatch.notify.urlopen", return_value=io.BytesIO(b'{"ok":false,"error":"invalid_auth"}')) as slack:
