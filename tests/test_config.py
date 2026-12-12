@@ -112,6 +112,18 @@ class CommentTest(unittest.TestCase):
             config.load(self.root, home=self.root)
 
 
+class ExampleTest(unittest.TestCase):
+    def test_annotated_example_in_the_readme_loads_and_names_every_setting(self):
+        text = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        example = text.split("### Annotated example")[1].split("```jsonc\n")[1].split("\n```")[0]
+        data = json.loads(config.plain(example))
+        self.assertEqual(config.KEYS - set(data), {"agent", "claude_path", "workspace", "state_dir"})
+        self.assertEqual(set(data["cloud_logs"]), config.cloud.KEYS)
+        root = Path(tempfile.mkdtemp())
+        (root / "config.jsonc").write_text(example)
+        self.assertEqual(config.load(root, home=root).cloud_logs["athena_databases"], ["edge_logs"])
+
+
 class NotifyTest(unittest.TestCase):
     def test_transient_failure_is_retried_once(self):
         responses = [OSError("reset"), io.BytesIO(b'{"ok":true}')]

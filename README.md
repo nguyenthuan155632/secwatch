@@ -347,6 +347,59 @@ A case is a JSON file in `~/.config/secwatch/evals/`, named in lowercase letters
 
 Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
 
+### Annotated example
+
+Every key with a note, grouped by what it controls. The values are the defaults unless the note says otherwise, and the names are made up. The four path keys (`agent`, `claude_path`, `workspace`, `state_dir`) are left out: see the table. Copy it to `~/.config/secwatch/config.jsonc` and keep what you need:
+
+```jsonc
+{
+  // Slack
+  "slack_channel": "#security-alerts",  // required
+  "slack_mode": "changes",              // "every-scan" (default): one message per scan
+                                        // "changes": only when an incident changes or the scan needs attention, and once every 24 hours
+
+  // Agent and model
+  "model": "",                          // Cursor only. Empty means the account default.
+  "claude_model": "",                   // Claude only. Empty means the CLI default.
+  "datadog_mcp_url": "https://mcp.datadoghq.com/v1/mcp?toolsets=core,security",  // Claude only. Log in again after a change.
+  "agent_timeout_minutes": 40,          // 5-59. The longest one scan may take. Keep it below the schedule interval.
+
+  // The scan
+  "max_window_hours": 2,                // 0-168. A scan looks back this far at most. Older time becomes a gap: see `secwatch gaps`.
+  "settle_minutes": 5,                  // 0-30. A window ends this long before the clock, so late-indexed events are not skipped.
+  "collect": false,                     // true runs the query pack before each scan and gives the agent its leads.
+  "collect_model": "",                  // Model for the collection run. Empty means the scan's model.
+  "experiment_interval_hours": 24,      // 0-168. The agent may try one adaptive experiment in this many hours.
+
+  // Investigations: after a scan, or `secwatch investigate REFERENCE`
+  "investigate": 0,                     // 0-3. Incidents a scan investigates by itself. 0 turns it off.
+  "investigate_severity": "medium",     // "medium" or "high". The least severity a scan investigates by itself.
+  "investigate_minutes": 20,            // 5-59. Time for each agent run. One investigation has at most 1 + rounds runs.
+  "investigate_hours": 0,               // 0-168. How far back an investigation looks. 0 follows max_window_hours.
+
+  // Cloud logs for investigations. Leave the whole object out to use Datadog only.
+  "cloud_logs": {
+    "aws_profile": "audit-readonly",    // required. An `aws` profile whose session is valid without a prompt.
+    "cloudtrail": true,                 // the account's own event history. A free API read. Default false.
+    "guardduty": true,                  // the account's threat findings. A free API read. Default false.
+    "regions": ["us-east-1"],           // other regions those two may read. Account-wide services record there.
+    "athena_workgroup": "audit",        // needed only with athena_databases
+    "athena_databases": ["edge_logs"],  // databases the agent may query. Billed by bytes scanned.
+    "log_groups": ["/app/"],            // log group name prefixes for Logs Insights. Billed by bytes scanned.
+    "max_scan_gb": 150,                 // 1-5000. A query that scans more than this is stopped.
+    "queries": 4,                       // 1-8. Queries per round, the free lookups included.
+    "rounds": 2,                        // 1-3. Times the agent may ask and run again with the results.
+    "rows": 120,                        // 1-500. Rows kept per query.
+    "query_minutes": 5,                 // 1-15. A query that runs longer is stopped.
+    "max_tables": 40,                   // 1-200. Tables listed for the agent per database.
+    "max_log_groups": 80                // 1-500. Log groups listed per prefix.
+  }
+}
+```
+
+The cost of an investigation is bounded by `queries` × `rounds` × `max_scan_gb` for the billed sources, and by `investigate` × (1 + `rounds`) × `investigate_minutes` of agent time after each scan.
+
+
 To allow another Datadog read tool, add it to `READ_TOOLS` in `src/secwatch/gate.py`, explain why it is read-only, and release a new version. Tools not listed there are denied.
 
 ## Changing the schedule
