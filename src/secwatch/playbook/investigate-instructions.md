@@ -45,7 +45,7 @@ fields @timestamp, @message | filter @message like /203.0.113.7/ | sort @timesta
 
 - An Athena query is one SELECT (or WITH ... SELECT). The runner refuses anything that could write.
 - Always filter on the partition columns the catalogue names and on the time, so that only `look_from` to `look_to` is read. A Logs Insights range outside that limit is refused. The logs are large, a query that scans too much is stopped, and scanned bytes cost money.
-- Aggregate. You get at most 120 rows per query and long cells are cut.
+- Aggregate. You get a limited number of rows per query, which the results file states, and long cells are cut.
 - Never put a value from attacker-controlled text into a query without checking that it is a plain address, hash or path.
 
 The runner then runs this investigation again with the results in `cloud_results`, and tells you whether you may ask once more. When `cloud_queries` says `done`, write the final note and ask for nothing.

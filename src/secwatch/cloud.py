@@ -28,7 +28,7 @@ import time
 from secwatch.report import UTC_FORMAT, parse_utc
 
 KEYS = {"aws_profile", "athena_workgroup", "athena_databases", "log_groups", "cloudtrail", "guardduty", "regions",
-        "max_scan_gb", "queries"}
+        "max_scan_gb", "queries", "rounds", "rows", "query_minutes", "max_tables", "max_log_groups"}
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 GROUP = re.compile(r"/?[A-Za-z0-9_./-]{1,256}")
 REQUEST = re.compile(r"^```(athena|insights|cloudtrail|guardduty)[ \t]+([^\n`]+)\n(.*?)^```[ \t]*$", re.M | re.S)
@@ -42,7 +42,7 @@ COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
 WRITES = re.compile(r"\b(?:insert|create|drop|alter|unload|msck|delete|update|merge|grant|revoke|call|execute|prepare|"
                     r"deallocate|truncate|vacuum|optimize|use|set|reset|start|commit|rollback|analyze|refresh|comment)\b", re.I)
 MAX_STATEMENT = 6000
-MAX_ROWS = 120
+MAX_ROWS = 120  # Defaults. `cloud_logs` may change the rows, tables, log groups and the time a query may take.
 MAX_CELL = 240
 MAX_TABLES = 40
 MAX_GROUPS = 80
@@ -85,7 +85,8 @@ def settings(data):
     if not databases and not groups and not any(switches.values()):
         raise ValueError("cloud_logs needs athena_databases, log_groups, cloudtrail or guardduty")
     limits = {}
-    for key, default, most in (("max_scan_gb", 150, 5000), ("queries", 4, 8)):
+    for key, default, most in (("max_scan_gb", 150, 5000), ("queries", 4, 8), ("rounds", 2, 3), ("rows", MAX_ROWS, 500),
+                               ("query_minutes", QUERY_TIMEOUT // 60, 15), ("max_tables", MAX_TABLES, 200), ("max_log_groups", MAX_GROUPS, 500)):
         limits[key] = data.get(key, default)
         if not isinstance(limits[key], int) or isinstance(limits[key], bool) or not 1 <= limits[key] <= most:
             raise ValueError(f"cloud_logs.{key} must be an integer between 1 and {most}")
@@ -199,7 +200,7 @@ def catalogue(cloud):
     for database in cloud["athena_databases"]:
         lines += [f"## Athena database `{database}`", ""]
         try:
-            tables = _aws(cloud, "glue", "get-tables", "--database-name", database, "--max-items", str(MAX_TABLES)).get("TableList", [])
+            tables = _aws(cloud, "glue", "get-tables", "--database-name", database, "--max-items", str(cloud["max_tables"])).get("TableList", [])
         except (CloudError, ValueError) as error:
             lines += [f"Not readable: {error}", ""]
             continue
@@ -215,7 +216,7 @@ def catalogue(cloud):
         lines += [f"## Log groups under `{prefix}`", ""]
         try:
             groups = _aws(cloud, "logs", "describe-log-groups", "--log-group-name-prefix", prefix,
-                          "--max-items", str(MAX_GROUPS)).get("logGroups", [])
+                          "--max-items", str(cloud["max_log_groups"])).get("logGroups", [])
             lines += [f"- `{group['logGroupName']}`" for group in groups] or ["None."]
         except (CloudError, ValueError) as error:
             lines.append(f"Not readable: {error}")
@@ -225,7 +226,7 @@ def catalogue(cloud):
         lines += ["## CloudTrail event history", "", "Who did what on the cloud account itself: sign-ins, and calls that create, change or delete "
                   "a resource. Not the reads and writes of data. One lookup takes one attribute: EventName, Username, ResourceName, EventSource, "
                   "AccessKeyId, EventId, ReadOnly or ResourceType. `ReadOnly=false` lists every change, but the applications' own routine calls fill its "
-                  f"{MAX_ROWS} rows, so name the service (`EventSource=iam.amazonaws.com`) or the call (`EventName=ConsoleLogin`) when you can. Events of account-wide services such as "
+                  f"{cloud['rows']} rows, so name the service (`EventSource=iam.amazonaws.com`) or the call (`EventName=ConsoleLogin`) when you can. Events of account-wide services such as "
                   f"identity management are kept in `us-east-1`. Regions: {places}.", ""]
     if cloud["guardduty"]:
         lines += ["## GuardDuty findings", ""]
@@ -243,7 +244,7 @@ def catalogue(cloud):
 def _wait(cloud, poll, stop, sleep):
     """Poll until the query ends. Return its last state, or stop it when it scans too much or takes too long."""
     limit = cloud["max_scan_gb"] * 1e9
-    for _ in range(QUERY_TIMEOUT // POLL_SECONDS):
+    for _ in range(cloud["query_minutes"] * 60 // POLL_SECONDS):
         state, scanned, detail = poll()
         if scanned > limit:
             stop()
@@ -269,14 +270,14 @@ def athena(cloud, database, statement, sleep=time.sleep):
         return (state, execution.get("Statistics", {}).get("DataScannedInBytes", 0),
                 " ".join(str(execution["Status"].get("StateChangeReason", "")).split())[:300])
     scanned = _wait(cloud, poll, lambda: _aws(cloud, "athena", "stop-query-execution", "--query-execution-id", run), sleep)
-    result = _aws(cloud, "athena", "get-query-results", "--query-execution-id", run, "--max-items", str(MAX_ROWS + 1))
+    result = _aws(cloud, "athena", "get-query-results", "--query-execution-id", run, "--max-items", str(cloud["rows"] + 1))
     return [[cell.get("VarCharValue", "") for cell in row["Data"]] for row in result["ResultSet"]["Rows"]], scanned
 
 
 def insights(cloud, group, start, end, statement, sleep=time.sleep):
     """Run one CloudWatch Logs Insights query. Return (rows with the header first, bytes scanned)."""
     run = _aws(cloud, "logs", "start-query", "--log-group-name", group, "--start-time", str(int(start.timestamp())),
-               "--end-time", str(int(end.timestamp())), "--limit", str(MAX_ROWS), "--query-string", statement)["queryId"]
+               "--end-time", str(int(end.timestamp())), "--limit", str(cloud["rows"]), "--query-string", statement)["queryId"]
     last = {}
 
     def poll():
@@ -292,7 +293,7 @@ def insights(cloud, group, start, end, statement, sleep=time.sleep):
 def trail(cloud, key, value, start, end, region=None):
     """Look up CloudTrail events by one attribute. Return (rows with the header first, 0 bytes billed)."""
     events = _aws(cloud, "cloudtrail", "lookup-events", "--lookup-attributes", json.dumps([{"AttributeKey": key, "AttributeValue": value}]),
-                  "--start-time", start.strftime(UTC_FORMAT), "--end-time", end.strftime(UTC_FORMAT), "--max-items", str(MAX_ROWS),
+                  "--start-time", start.strftime(UTC_FORMAT), "--end-time", end.strftime(UTC_FORMAT), "--max-items", str(cloud["rows"]),
                   region=region).get("Events", [])
     rows = [["time", "event", "service", "user", "from address", "agent", "error", "region", "resources"]]
     for event in events:
@@ -338,23 +339,23 @@ def _where(target):
     return " ".join(part.strftime(UTC_FORMAT) if hasattr(part, "strftime") else str(part) for part in target if part is not None)
 
 
-def _table(rows):
+def _table(rows, most):
     if len(rows) < 2:
         return "No row matched."
     clean = lambda cell: " ".join(str(cell).replace("|", "/").split())[:MAX_CELL]
     return "\n".join(["| " + " | ".join(clean(cell) for cell in rows[0]) + " |", "| " + " | ".join("---" for _ in rows[0]) + " |",
-                      *("| " + " | ".join(clean(cell) for cell in row) + " |" for row in rows[1:MAX_ROWS + 1])])
+                      *("| " + " | ".join(clean(cell) for cell in row) + " |" for row in rows[1:most + 1])])
 
 
 def evidence(cloud, accepted, refused, sleep=time.sleep):
     """Run the accepted queries. Return (a Markdown file with every result or error, a summary line)."""
-    parts, ran, scanned_all = ["# Cloud query results", "", f"At most {MAX_ROWS} rows per query are shown. Times are UTC.", ""], 0, 0
+    parts, ran, scanned_all = ["# Cloud query results", "", f"At most {cloud['rows']} rows per query are shown. Times are UTC.", ""], 0, 0
     for number, (kind, target, statement) in enumerate(accepted, 1):
         parts += [f"## Query {number}: {kind} `{_where(target)}`", "", *(["```", statement, "```", ""] if statement else [])]
         try:
             rows, scanned = RUNNERS[kind](cloud, target, statement, sleep)
             ran, scanned_all = ran + 1, scanned_all + scanned
-            parts += [f"{max(len(rows) - 1, 0)} row(s), {scanned / 1e9:.2f} GB scanned.", "", _table(rows), ""]
+            parts += [f"{max(len(rows) - 1, 0)} row(s), {scanned / 1e9:.2f} GB scanned.", "", _table(rows, cloud["rows"]), ""]
         except (CloudError, ValueError, KeyError) as error:
             parts += [f"Not run: {error}", ""]
     parts += [f"- {line}" for line in refused]

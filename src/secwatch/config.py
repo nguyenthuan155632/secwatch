@@ -29,7 +29,8 @@ SERVICE_PATTERN = re.compile(r"[A-Za-z0-9*][A-Za-z0-9._*-]{0,99}")  # A Datadog 
 MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
-        "max_window_hours", "slack_mode", "collect", "collect_model", "investigate", "cloud_logs"}
+        "max_window_hours", "slack_mode", "collect", "collect_model", "investigate", "investigate_minutes", "investigate_hours",
+        "investigate_severity", "cloud_logs"}
 SLACK_MODES = ("every-scan", "changes")
 HEARTBEAT = 24 * 3600  # In `changes` mode a quiet scanner still posts this often, so silence means trouble.
 
@@ -57,6 +58,9 @@ class Config:
     collect_model: str = ""  # Model for the collection run. Empty means the scan's own model.
     slack_mode: str = "every-scan"  # `changes` posts only when an incident changes or the scan needs attention.
     investigate: int = 0  # Incidents to investigate after each scan: those newly opened or raised at medium or high.
+    investigate_minutes: int = 20  # Time for each agent run of an investigation. A scheduled scan must still fit in the hour.
+    investigate_hours: int = 0  # How far back an investigation looks. 0 means as far as `max_window_hours`.
+    investigate_severity: str = "medium"  # The least severity a scan investigates by itself: medium or high.
     cloud_logs: object = None  # Which cloud logs an investigation may query. None means Datadog only.
 
     @property
@@ -175,6 +179,14 @@ def load(config_dir=CONFIG_DIR, home=None):
     investigate = data.get("investigate", 0)
     if not isinstance(investigate, int) or isinstance(investigate, bool) or not 0 <= investigate <= 3:
         raise ValueError("investigate must be an integer between 0 and 3: the incidents to investigate after a scan")
+    minutes, hours = data.get("investigate_minutes", 20), data.get("investigate_hours", 0)
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not 5 <= minutes <= 59:
+        raise ValueError("investigate_minutes must be an integer between 5 and 59")
+    if not isinstance(hours, int) or isinstance(hours, bool) or not 0 <= hours <= 168:
+        raise ValueError("investigate_hours must be an integer between 0 and 168; 0 follows max_window_hours")
+    least = data.get("investigate_severity", "medium")
+    if least not in ("medium", "high"):
+        raise ValueError("investigate_severity must be medium or high")
     cloud_logs = cloud.settings(data.get("cloud_logs"))
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
@@ -201,5 +213,8 @@ def load(config_dir=CONFIG_DIR, home=None):
         collect=collect,
         collect_model=collect_model,
         investigate=investigate,
+        investigate_minutes=minutes,
+        investigate_hours=hours,
+        investigate_severity=least,
         cloud_logs=cloud_logs,
     )

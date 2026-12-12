@@ -6,7 +6,7 @@ read tools, through the same gate as a scan, then, when the note asks and the op
 configured them, with queries on the cloud account's own logs.
 
 Flow: case file and catalogue -> agent run (Datadog) -> queries the note asks for -> the runner
-checks and runs them -> agent run with the results, up to `ROUNDS` times -> note stored with the
+checks and runs them -> agent run with the results, up to `rounds` times -> note stored with the
 incident -> dashboard -> Slack.
 
 The agent never gets cloud access. A missing cloud session skips those steps and the note says
@@ -24,12 +24,10 @@ from pathlib import Path
 from secwatch import cloud, gate, scanner, store
 from secwatch.report import PRIVATE_DATA, REPORT_NAME, UTC_FORMAT, redact, without_ips
 
-TIMEOUT = 20 * 60  # Seconds for each agent run. A scheduled scan must still fit in the hour.
 SECTION = r"^## {}[ \t]*\n(.*?)(?=^## |\Z)"
 SEVERITY = re.compile(r"\s*`?(low|medium|high)\b", re.I)
 SECRET_KINDS = ("credential", "private key")
 EXCERPTS = 3  # Report sections about the incident that go into the case, newest first.
-ROUNDS = 2  # Times the agent may ask for cloud queries and run again with the results.
 
 
 def part(note, title):
@@ -97,14 +95,15 @@ def ask(config, agent, servers, tools, files, queries, window):
 def investigate(config, text, now, use_cloud=True, hours=None):
     """Investigate one incident and store the note. Return the reference.
 
-    The agent is told to look no further back than `hours` before `now`: by default the longest
-    window a scan covers, so an investigation costs about what the scan that raised it did.
+    The agent is told to look no further back than `hours` before `now`: by default
+    `investigate_hours`, or without it the longest window a scan covers, so an investigation costs
+    about what the scan that raised it did.
     """
-    window = (now - timedelta(hours=hours or max(config.max_window // 3600, 1)), now)
+    window = (now - timedelta(hours=hours or config.investigate_hours or max(config.max_window // 3600, 1)), now)
     store.sync(config)
     known = store.resolve(config, text)
     reference = known["reference"]
-    config = dataclasses.replace(config, agent_timeout=min(config.agent_timeout, TIMEOUT))
+    config = dataclasses.replace(config, agent_timeout=config.investigate_minutes * 60)
     agent = gate.backend(config)
     servers, tools = agent.preflight(config)
     logs = config.cloud_logs if use_cloud and config.cloud_logs and cloud.available(config.cloud_logs) else None
@@ -113,7 +112,7 @@ def investigate(config, text, now, use_cloud=True, hours=None):
         files[gate.SOURCES] = cloud.catalogue(logs)
     note, calls, reads = ask(config, agent, servers, tools, files, f"allowed, at most {logs['queries']}" if logs else "unavailable", window)
     sources, results = "Datadog", ""
-    for left in reversed(range(ROUNDS if logs else 0)):
+    for left in reversed(range(logs["rounds"] if logs else 0)):
         accepted, refused = cloud.requests(part(note, "Cloud queries"), logs, *window)
         if not accepted and not refused:
             break

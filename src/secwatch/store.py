@@ -314,17 +314,17 @@ INVESTIGATE_WITHIN = "-1 day"  # A change older than this no longer starts an in
 def to_investigate(config, now, limit):
     """Open incidents that deserve a closer look now, most severe first.
 
-    One qualifies when it is verified and at least medium, the operator has not called it benign,
+    One qualifies when it is verified and at least `investigate_severity`, the operator has not called it benign,
     and it was opened, reopened, raised or verified in the last day and not investigated since.
     """
     with closing(connect(config)) as database:
         rows = database.execute(
             "SELECT i.reference, max(c.at) FROM incidents i JOIN changes c ON c.scope=i.scope AND c.reference=i.reference "
-            "WHERE i.scope=? AND i.state='open' AND i.verified=1 AND i.severity IN ('medium', 'high') "
+            "WHERE i.scope=? AND i.state='open' AND i.verified=1 AND i.severity IN ('high', ?) "
             f"AND c.change IN ({','.join('?' * len(ALERTING))}) AND c.at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, ?) "
             "AND NOT EXISTS (SELECT 1 FROM investigations n WHERE n.scope=i.scope AND n.reference=i.reference AND n.at>=c.at) "
             "GROUP BY i.reference ORDER BY CASE i.severity WHEN 'high' THEN 0 ELSE 1 END, max(c.at) DESC",
-            (config.scope, *ALERTING, now.strftime(UTC_FORMAT), INVESTIGATE_WITHIN)).fetchall()
+            (config.scope, config.investigate_severity, *ALERTING, now.strftime(UTC_FORMAT), INVESTIGATE_WITHIN)).fetchall()
         return [reference for reference, _ in rows if _verdict(database, config.scope, reference) != "benign"][:limit]
 
 

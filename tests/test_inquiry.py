@@ -136,7 +136,7 @@ class InvestigateTest(InquiryCase):
         self.assertNotIn("storefront-timeouts", case)
         self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable\n"
                       "look_from: 2026-11-28T12:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n", self.prompts[0])
-        self.assertLessEqual(self.timeout, inquiry.TIMEOUT)
+        self.assertEqual(self.timeout, 20 * 60)
         self.assertIn("Investigated accounts-odd-signin: suggested severity low, from Datadog (2 tool calls, 1 Datadog reads)",
                       output.getvalue())
         (reference, at, severity, sources, conclusion, note), = store.investigations(self.config)
@@ -197,6 +197,34 @@ class InvestigateTest(InquiryCase):
                          ["allowed, at most 4", "allowed, at most 4", "done, write the final note"])
         self.assertEqual(self.staged[2][gate.RESULTS].count("## Query 1: athena"), 2)
 
+    def test_limits_come_from_the_settings(self):
+        self.with_cloud()
+        self.config = dataclasses.replace(self.config, investigate_minutes=7, investigate_hours=6,
+                                          cloud_logs=cloud.settings({**CLOUD, "rounds": 1, "rows": 10, "max_tables": 3, "max_log_groups": 5}))
+        self.investigate_at("12:30")
+        again = "\n## Cloud queries\n\n```athena edge\nSELECT count(*) FROM main WHERE date = '2026/11/28'\n```\n"
+        self.notes = [NOTE + again, NOTE + again]
+        with redirect_stdout(io.StringIO()):
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertEqual(self.timeout, 7 * 60)
+        self.assertIn("look_from: 2026-11-28T08:00:00Z\n", self.prompts[0])
+        self.assertEqual([prompt.split("cloud_queries: ")[1].split("\n")[0] for prompt in self.prompts],
+                         ["allowed, at most 4", "done, write the final note"])
+        self.assertIn("At most 10 rows per query", self.staged[1][gate.RESULTS])
+        limits = {call[1]: call[call.index("--max-items") + 1] for call in self.aws if "--max-items" in call}
+        self.assertEqual(limits, {"get-tables": "3", "describe-log-groups": "5", "get-query-results": "11"})
+        (self.config.config_dir / "config.json").write_text(json.dumps(
+            {"slack_channel": "#c", "investigate_minutes": 9, "investigate_hours": 12, "investigate_severity": "high"}))
+        loaded = load(self.config.config_dir, home=self.root)
+        self.assertEqual((loaded.investigate_minutes, loaded.investigate_hours, loaded.investigate_severity), (9, 12, "high"))
+        for bad in ({"investigate_minutes": 90}, {"investigate_hours": -1}, {"investigate_severity": "low"}):
+            (self.config.config_dir / "config.json").write_text(json.dumps({"slack_channel": "#c", **bad}))
+            with self.assertRaises(ValueError):
+                load(self.config.config_dir, home=self.root)
+        for bad in ({"rounds": 0}, {"rows": 9999}, {"query_minutes": 60}):
+            with self.assertRaises(ValueError):
+                cloud.settings({**CLOUD, **bad})
+
     def test_wider_look_back_is_only_what_the_operator_asks_for(self):
         self.with_cloud()
         self.investigate_at("12:30")
@@ -239,6 +267,11 @@ class AfterScanTest(InquiryCase):
             moment.now.return_value = parse_utc(f"2026-11-28T{clock}:00Z")
             scanner.run(self.config)
         return errors.getvalue()
+
+    def test_medium_incident_is_left_alone_when_only_high_is_wanted(self):
+        self.config = dataclasses.replace(self.config, investigate=1, investigate_severity="high")
+        self.scan("12:30")
+        self.assertEqual((len(self.prompts), store.investigations(self.config)), (0, []))
 
     def test_scan_investigates_a_new_medium_incident_once(self):
         self.config = dataclasses.replace(self.config, investigate=1)
