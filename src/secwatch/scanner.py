@@ -242,13 +242,59 @@ def deliver_held(config):
     for path in sorted(held.glob("*.json")):
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
-            deliver(config, "_Delayed: Slack was unreachable when this scan finished._\n" + entry["message"],
+            deliver(config, "_Delayed: this summary was not posted when its scan finished._\n" + entry["message"],
                     entry["reply"])
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             print(f"Held Slack summary {path.name} not delivered: {error}", file=sys.stderr)
             return
         path.unlink()
         print(f"Delivered held Slack summary {path.stem}")
+
+
+def investigation_message(reference, was, severity, sources, conclusion):
+    return (f"*Investigation* `{reference}`\n_Reported as {was}. The investigation suggests {severity}. "
+            f"Sources: {sources}._\n\n{conclusion}")
+
+
+def release_pending(config):
+    """A run that stopped between its scan and its investigations left a summary waiting. Post it as it is."""
+    for path in sorted((config.state_dir / "pending").glob("*.json")):
+        path.replace(private_dir(config.state_dir / "undelivered") / path.name)
+
+
+def deliver_pending(config, outcomes):
+    """Post the scan summaries that waited for their investigations, each with what those found.
+
+    A new or raised incident reaches Slack only after its investigation read the subject's history.
+    In `changes` mode a summary is not posted at all when every incident change it would announce was
+    investigated and came out below `investigate_severity`, and it has nothing else to say: the report,
+    the dashboard and `secwatch incidents` keep it. An investigation that failed or was not run counts
+    as not ordinary, so its incident is announced as the scan reported it.
+    """
+    found, told = {reference: rest for reference, *rest in outcomes}, set()
+    for path in sorted((config.state_dir / "pending").glob("*.json")):
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        message, mine = entry["message"], [reference for reference in entry["references"] if reference in found]
+        for reference in mine:
+            message += "\n\n" + investigation_message(reference, *found[reference])
+        told.update(mine)
+        least = store.RANK[config.investigate_severity]
+        ordinary = len(mine) == len(entry["references"]) and all(store.RANK.get(found[name][1], least) < least for name in mine)
+        if ordinary and quiet(config, entry["status"], [], entry["notable"]):
+            path.unlink()
+            print(f"Slack not posted: the investigation found {', '.join(mine)} ordinary (slack_mode is `changes`)")
+            continue
+        try:
+            deliver(config, message, entry["reply"])
+            (config.scope_dir / "last-slack").touch()
+        except (OSError, ValueError, RuntimeError):
+            write_private(private_dir(config.state_dir / "undelivered") / path.name, json.dumps({"message": message, "reply": entry["reply"]}))
+            path.unlink()
+            raise
+        path.unlink()
+    for reference, *rest in outcomes:
+        if reference not in told:
+            alert(config, investigation_message(reference, *rest))
 
 
 def report_path(reports, end):
@@ -284,6 +330,14 @@ def finish(config, found, target, start, end, gap=None, title=""):
         return
     if quiet(config, found.status, changes, found.blocked or gap or found.removed or title):
         print("Slack not posted: no incident changed (slack_mode is `changes`)")
+        return
+    if config.investigate and changes:
+        # What changed is investigated next. Slack hears about it once, with what the investigation found.
+        waiting = private_dir(config.state_dir / "pending") / f"{target.stem}.json"
+        write_private(waiting, json.dumps({
+            "message": message, "reply": reply, "status": found.status, "notable": bool(found.blocked or gap or found.removed or title),
+            "references": [line.split("`")[1] for line in changes]}))
+        print("Slack waits for the investigation of what changed")
         return
     try:
         deliver(config, message, reply)
@@ -515,6 +569,7 @@ def run(config, backfilling=False, suggesting=False, investigating=None, cloud=T
         except BlockingIOError:
             print("Previous scan still active")
             return
+        release_pending(config)
         deliver_held(config)
         now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=config.settle)
         from secwatch import inquiry  # It imports this module.
@@ -523,4 +578,4 @@ def run(config, backfilling=False, suggesting=False, investigating=None, cloud=T
             return
         (suggest if suggesting else backfill if backfilling else investigate)(config, now)
         if config.investigate and not suggesting:
-            inquiry.after_scan(config, datetime.now(UTC).replace(microsecond=0))
+            deliver_pending(config, inquiry.after_scan(config, datetime.now(UTC).replace(microsecond=0)))

@@ -43,7 +43,7 @@ fields @timestamp, @message | filter @message like /203.0.113.7/ | limit 20
 fields @message
 ```
 
-```insights /app/storefront/nginx 2026-11-01T00:00:00Z 2026-11-28T13:00:00Z
+```insights /app/storefront/nginx 2026-10-01T00:00:00Z 2026-11-28T13:00:00Z
 fields @message
 ```
 """
@@ -135,7 +135,8 @@ class InvestigateTest(InquiryCase):
         self.assertIn("Whether pages returned data is unknown.", case)
         self.assertNotIn("storefront-timeouts", case)
         self.assertIn("cloud_sources: none\ncloud_results: none\ncloud_queries: unavailable\n"
-                      "look_from: 2026-11-28T12:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n", self.prompts[0])
+                      "look_from: 2026-11-28T12:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n"
+                      "history_from: 2026-11-21T14:00:00Z\ncloud_history_from: none\n", self.prompts[0])
         self.assertEqual(self.timeout, 20 * 60)
         self.assertIn("Investigated accounts-odd-signin: suggested severity low, from Datadog (2 tool calls, 1 Datadog reads)",
                       output.getvalue())
@@ -179,7 +180,7 @@ class InvestigateTest(InquiryCase):
         self.assertIn("| 2026-11-28 12:29:02 | GET /a / 200 |", results)
         for reason in ("athena query refused: more than one statement", "athena query refused: database `elsewhere` is not listed",
                        "insights query refused: log group `/other/group` is not under a listed prefix",
-                       "insights query refused: the time range must lie inside 2026-11-28T12:00:00Z to 2026-11-28T14:00:00Z"):
+                       "insights query refused: the time range must lie inside 2026-10-29T14:00:00Z to 2026-11-28T14:00:00Z"):
             self.assertIn(reason, results)
         self.assertIn("## Your note so far", self.staged[1][gate.CASE])
         (_, _, severity, sources, _, note), = store.investigations(self.config)
@@ -214,10 +215,12 @@ class InvestigateTest(InquiryCase):
         limits = {call[1]: call[call.index("--max-items") + 1] for call in self.aws if "--max-items" in call}
         self.assertEqual(limits, {"get-tables": "3", "describe-log-groups": "5", "get-query-results": "11"})
         (self.config.config_dir / "config.json").write_text(json.dumps(
-            {"slack_channel": "#c", "investigate_minutes": 9, "investigate_hours": 12, "investigate_severity": "high"}))
+            {"slack_channel": "#c", "investigate_minutes": 9, "investigate_hours": 12, "investigate_severity": "high", "history_days": 15}))
         loaded = load(self.config.config_dir, home=self.root)
-        self.assertEqual((loaded.investigate_minutes, loaded.investigate_hours, loaded.investigate_severity), (9, 12, "high"))
-        for bad in ({"investigate_minutes": 90}, {"investigate_hours": -1}, {"investigate_severity": "low"}):
+        self.assertEqual((loaded.investigate_minutes, loaded.investigate_hours, loaded.investigate_severity, loaded.history_days),
+                         (9, 12, "high", 15))
+        for bad in ({"investigate_minutes": 90}, {"investigate_hours": -1}, {"investigate_severity": "low"}, {"history_days": 0},
+                    {"history_days": 91}, {"cloud_logs": {**CLOUD, "history_days": 401}}):
             (self.config.config_dir / "config.json").write_text(json.dumps({"slack_channel": "#c", **bad}))
             with self.assertRaises(ValueError):
                 load(self.config.config_dir, home=self.root)
@@ -225,16 +228,24 @@ class InvestigateTest(InquiryCase):
             with self.assertRaises(ValueError):
                 cloud.settings({**CLOUD, **bad})
 
-    def test_wider_look_back_is_only_what_the_operator_asks_for(self):
+    def test_subject_history_reaches_past_the_look_back_and_no_further_than_the_operator_allows(self):
         self.with_cloud()
+        self.config = dataclasses.replace(self.config, history_days=3, cloud_logs=cloud.settings({**CLOUD, "history_days": 10}))
         self.investigate_at("12:30")
-        early = "\n## Cloud queries\n\n```insights /app/storefront/nginx 2026-11-27T20:00:00Z 2026-11-27T21:00:00Z\nfields @message\n```\n"
-        for hours, ran in ((None, 0), (24, 1)):
-            self.notes, self.prompts, self.aws = [NOTE + early, NOTE], [], []
+        ask = "\n## Cloud queries\n\n```insights /app/storefront/nginx {}T20:00:00Z {}T21:00:00Z\nfields @message\n```\n"
+        # Nine days back is inside the cloud history. Twelve days back is not, unless the operator widens this one run.
+        for day, hours, ran in (("2026-11-19", None, 1), ("2026-11-16", None, 0), ("2026-11-16", 24 * 14, 1)):
+            self.notes, self.prompts, self.aws = [NOTE + ask.format(day, day), NOTE], [], []
             with redirect_stdout(io.StringIO()):
                 inquiry.investigate(self.config, "accounts-odd-signin", NOW, hours=hours)
             self.assertEqual(sum(call[:2] == ("logs", "start-query") for call in self.aws), ran)
-        self.assertIn("look_from: 2026-11-27T14:00:00Z\n", self.prompts[0])
+        self.assertIn("look_from: 2026-11-14T14:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n"
+                      "history_from: 2026-11-14T14:00:00Z\ncloud_history_from: 2026-11-14T14:00:00Z\n", self.prompts[0])
+        self.notes, self.prompts = [NOTE], []
+        with redirect_stdout(io.StringIO()):
+            inquiry.investigate(self.config, "accounts-odd-signin", NOW)
+        self.assertIn("look_from: 2026-11-28T12:00:00Z\nlook_to: 2026-11-28T14:00:00Z\n"
+                      "history_from: 2026-11-25T14:00:00Z\ncloud_history_from: 2026-11-18T14:00:00Z\n", self.prompts[0])
         for argv in (["scan", "--hours", "3"], ["investigate", "x", "--hours", "0"], ["investigate", "x", "--hours", "200"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 cli.main(argv)
@@ -282,6 +293,54 @@ class AfterScanTest(InquiryCase):
         self.scan("13:30")  # The incident recurs without a change, so it is not investigated again.
         self.assertEqual(len(self.prompts), 1)
 
+    def posts(self):
+        return [self.slack_text(call) for call in self.slack.call_args_list]
+
+    def recently_posted(self):
+        self.config.scope_dir.mkdir(parents=True, exist_ok=True)
+        (self.config.scope_dir / "last-slack").touch()
+
+    def test_slack_hears_of_a_new_incident_once_and_with_what_the_investigation_found(self):
+        self.config = dataclasses.replace(self.config, investigate=1)
+        self.scan("12:30")
+        post, = self.posts()
+        self.assertIn("*Incident changes*\n• `accounts-odd-signin` opened", post)
+        self.assertIn("*Investigation* `accounts-odd-signin`\n_Reported as medium. The investigation suggests low. Sources: Datadog._", post)
+        self.assertEqual(list((self.config.state_dir / "pending").glob("*.json")), [])
+
+    def test_changes_mode_posts_nothing_when_the_investigation_finds_the_incident_ordinary(self):
+        self.config = dataclasses.replace(self.config, investigate=1, slack_mode="changes")
+        self.recently_posted()
+        self.scan("12:30")
+        self.assertEqual(self.posts(), [])
+        self.assertEqual([row[:3:2] for row in store.investigations(self.config)], [("accounts-odd-signin", "low")])
+        self.body = self.body.replace("accounts-odd-signin", "accounts-second-signin")
+        self.notes = [NOTE.replace("low: a single read", "medium: the same client returned")]
+        self.scan("13:30")
+        post, = self.posts()
+        self.assertIn("`accounts-second-signin` opened", post)
+        self.assertIn("The investigation suggests medium.", post)
+
+    def test_incident_whose_investigation_failed_is_announced_as_the_scan_reported_it(self):
+        self.config = dataclasses.replace(self.config, investigate=1, slack_mode="changes")
+        self.recently_posted()
+        self.notes = [None]
+        self.scan("12:30")
+        post, = self.posts()
+        self.assertIn("`accounts-odd-signin` opened", post)
+        self.assertNotIn("*Investigation*", post)
+
+    def test_summary_left_waiting_by_a_stopped_run_is_posted_by_the_next(self):
+        self.config = dataclasses.replace(self.config, investigate=1)
+        with patch.object(inquiry, "after_scan", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.scan("12:30")
+        self.assertEqual(self.posts(), [])
+        self.config = dataclasses.replace(self.config, investigate=0)
+        self.body = self.body.replace(FINDINGS, "None new.")
+        self.scan("13:30")
+        self.assertIn("_Delayed: this summary was not posted when its scan finished._", self.posts()[0])
+        self.assertIn("`accounts-odd-signin` opened", self.posts()[0])
+
     def test_failed_investigation_does_not_fail_the_scan_and_off_is_the_default(self):
         self.scan("12:30")
         self.assertEqual(self.prompts, [])
@@ -306,7 +365,7 @@ class FreeSourcesTest(InquiryCase):
 ```guardduty 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z us-east-1
 ```
 
-```cloudtrail ReadOnly=false 2026-11-20T12:00:00Z 2026-11-28T14:00:00Z
+```cloudtrail ReadOnly=false 2026-10-20T12:00:00Z 2026-11-28T14:00:00Z
 ```
 
 ```cloudtrail Anything=x 2026-11-28T12:00:00Z 2026-11-28T14:00:00Z

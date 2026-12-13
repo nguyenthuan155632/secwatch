@@ -30,7 +30,7 @@ MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
         "max_window_hours", "slack_mode", "collect", "collect_model", "investigate", "investigate_minutes", "investigate_hours",
-        "investigate_severity", "cloud_logs"}
+        "investigate_severity", "history_days", "cloud_logs"}
 SLACK_MODES = ("every-scan", "changes")
 HEARTBEAT = 24 * 3600  # In `changes` mode a quiet scanner still posts this often, so silence means trouble.
 
@@ -60,6 +60,7 @@ class Config:
     investigate: int = 0  # Incidents to investigate after each scan: those newly opened or raised at medium or high.
     investigate_minutes: int = 20  # Time for each agent run of an investigation. A scheduled scan must still fit in the hour.
     investigate_hours: int = 0  # How far back an investigation looks. 0 means as far as `max_window_hours`.
+    history_days: int = 7  # How far back an investigation reads Datadog for the incident's own subjects: what Datadog keeps.
     investigate_severity: str = "medium"  # The least severity a scan investigates by itself: medium or high.
     cloud_logs: object = None  # Which cloud logs an investigation may query. None means Datadog only.
 
@@ -184,6 +185,9 @@ def load(config_dir=CONFIG_DIR, home=None):
         raise ValueError("investigate_minutes must be an integer between 5 and 59")
     if not isinstance(hours, int) or isinstance(hours, bool) or not 0 <= hours <= 168:
         raise ValueError("investigate_hours must be an integer between 0 and 168; 0 follows max_window_hours")
+    history = data.get("history_days", 7)
+    if not isinstance(history, int) or isinstance(history, bool) or not 1 <= history <= 90:
+        raise ValueError("history_days must be an integer between 1 and 90: the days of logs Datadog keeps")
     least = data.get("investigate_severity", "medium")
     if least not in ("medium", "high"):
         raise ValueError("investigate_severity must be medium or high")
@@ -215,6 +219,7 @@ def load(config_dir=CONFIG_DIR, home=None):
         investigate=investigate,
         investigate_minutes=minutes,
         investigate_hours=hours,
+        history_days=history,
         investigate_severity=least,
         cloud_logs=cloud_logs,
     )

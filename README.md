@@ -337,12 +337,13 @@ A case is a JSON file in `~/.config/secwatch/evals/`, named in lowercase letters
 | `max_window_hours` | no | `2` | 0–168. When the checkpoint is older than this, the scan reviews only the most recent hours and skips the rest. Slack and the report name the skipped interval, and `secwatch scan --backfill` reviews it later. `0` removes the limit. Must be longer than the schedule interval. |
 | `collect` | no | `false` | `true` runs the query pack before each scan and gives the agent the resulting leads. See [Leads](#leads-counts-baselines-and-rules). |
 | `collect_model` | no | the scan's model | Model for the collection run. It only relays fixed queries, so a small, fast model is enough. |
-| `slack_mode` | no | `every-scan` | `every-scan` posts one message per scan. `changes` posts only when an incident changes or the scan needs attention, and at least once every 24 hours. |
+| `slack_mode` | no | `every-scan` | `every-scan` posts one message per scan. `changes` posts only when an incident changes or the scan needs attention, and at least once every 24 hours. With `investigate` set, a scan that opens or raises an incident posts after its investigations, with what they found. In `changes` mode it posts nothing when every such incident was investigated and came out below `investigate_severity`. |
 | `investigate` | no | `0` | 0–3. After each scan, investigate up to this many incidents that the scan opened, reopened, raised or verified. Each one adds up to three agent runs, so keep it at 1 with an hourly schedule. |
 | `investigate_severity` | no | `medium` | `medium` or `high`: the least severity a scan investigates by itself. `secwatch investigate` takes any incident. |
 | `investigate_minutes` | no | `20` | 5–59. Time for each agent run of an investigation. |
 | `investigate_hours` | no | `0` | 0–168. How far back an investigation looks. `0` follows `max_window_hours`. `--hours` overrides it for one run. |
-| `cloud_logs` | no | none | Which cloud logs an investigation may query: an object with `aws_profile`, `athena_databases` (a list) with their `athena_workgroup`, `log_groups` (a list of CloudWatch log group name prefixes), `cloudtrail` and `guardduty` (`true` to let it look up the account's own event history and threat findings, which are free API reads), `regions` (other regions those two may read, such as `us-east-1` for account-wide services), and optionally these limits: `max_scan_gb` (default 150, per query), `queries` (default 4, per round), `rounds` (default 2, 1–3: how often the agent may ask and run again), `rows` (default 120, 1–500: rows kept per query), `query_minutes` (default 5, 1–15: a query running longer is stopped), `max_tables` (default 40, per database) and `max_log_groups` (default 80, per prefix) for the catalogue. Use any subset: leave out both Athena keys to run no Athena query. The runner uses your own `aws` session and never prompts: without a valid session the investigation uses Datadog only. Athena and Logs Insights bill by the bytes scanned, so size `max_scan_gb` for the hours an investigation looks back. |
+| `history_days` | no | `7` | 1–90. How far back an investigation reads Datadog for the incident's own subjects, whatever `investigate_hours` says. Set it to the days of logs your Datadog plan keeps. Older history comes from `cloud_logs`. |
+| `cloud_logs` | no | none | Which cloud logs an investigation may query: an object with `aws_profile`, `athena_databases` (a list) with their `athena_workgroup`, `log_groups` (a list of CloudWatch log group name prefixes), `cloudtrail` and `guardduty` (`true` to let it look up the account's own event history and threat findings, which are free API reads), `regions` (other regions those two may read, such as `us-east-1` for account-wide services), and optionally these limits: `max_scan_gb` (default 150, per query), `queries` (default 4, per round), `rounds` (default 2, 1–3: how often the agent may ask and run again), `rows` (default 120, 1–500: rows kept per query), `query_minutes` (default 5, 1–15: a query running longer is stopped), `max_tables` (default 40, per database) and `max_log_groups` (default 80, per prefix) for the catalogue, and `history_days` (default 30, 1–400: how far back a query about the incident's own subject may read, past what Datadog keeps). Use any subset: leave out both Athena keys to run no Athena query. The runner uses your own `aws` session and never prompts: without a valid session the investigation uses Datadog only. Athena and Logs Insights bill by the bytes scanned, so size `max_scan_gb` for the hours an investigation looks back. |
 | `experiment_interval_hours` | no | `24` | 0–168. The agent may run an adaptive experiment only when no report in that many hours recorded one. `0` allows one in every scan. |
 
 Any other key is rejected. `~/.config/secwatch/slack.token` holds the Slack token on one line, mode `0600`.
@@ -376,6 +377,7 @@ Every key with a note, grouped by what it controls. The values are the defaults 
   "investigate_severity": "medium",     // "medium" or "high". The least severity a scan investigates by itself.
   "investigate_minutes": 20,            // 5-59. Time for each agent run. One investigation has at most 1 + rounds runs.
   "investigate_hours": 0,               // 0-168. How far back an investigation looks. 0 follows max_window_hours.
+  "history_days": 7,                    // 1-90. How far back it reads Datadog for the incident's own subjects: what Datadog keeps.
 
   // Cloud logs for investigations. Leave the whole object out to use Datadog only.
   "cloud_logs": {
@@ -392,12 +394,13 @@ Every key with a note, grouped by what it controls. The values are the defaults 
     "rows": 120,                        // 1-500. Rows kept per query.
     "query_minutes": 5,                 // 1-15. A query that runs longer is stopped.
     "max_tables": 40,                   // 1-200. Tables listed for the agent per database.
-    "max_log_groups": 80                // 1-500. Log groups listed per prefix.
+    "max_log_groups": 80,               // 1-500. Log groups listed per prefix.
+    "history_days": 30                  // 1-400. How far back a query about the incident's own subject may read.
   }
 }
 ```
 
-The cost of an investigation is bounded by `queries` × `rounds` × `max_scan_gb` for the billed sources, and by `investigate` × (1 + `rounds`) × `investigate_minutes` of agent time after each scan.
+The cost of an investigation is bounded by `queries` × `rounds` × `max_scan_gb` for the billed sources, and by `investigate` × (1 + `rounds`) × `investigate_minutes` of agent time after each scan. A query about the incident's own subject may read `cloud_logs.history_days` back, so size `max_scan_gb` for that range on the sources you list.
 
 
 To allow another Datadog read tool, add it to `READ_TOOLS` in `src/secwatch/gate.py`, explain why it is read-only, and release a new version. Tools not listed there are denied.

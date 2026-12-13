@@ -28,7 +28,7 @@ import time
 from secwatch.report import UTC_FORMAT, parse_utc
 
 KEYS = {"aws_profile", "athena_workgroup", "athena_databases", "log_groups", "cloudtrail", "guardduty", "regions",
-        "max_scan_gb", "queries", "rounds", "rows", "query_minutes", "max_tables", "max_log_groups"}
+        "max_scan_gb", "queries", "rounds", "rows", "query_minutes", "max_tables", "max_log_groups", "history_days"}
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 GROUP = re.compile(r"/?[A-Za-z0-9_./-]{1,256}")
 REQUEST = re.compile(r"^```(athena|insights|cloudtrail|guardduty)[ \t]+([^\n`]+)\n(.*?)^```[ \t]*$", re.M | re.S)
@@ -48,6 +48,7 @@ MAX_TABLES = 40
 MAX_GROUPS = 80
 MAX_FINDINGS = 50  # The most the service returns in one read.
 POLL_SECONDS = 3
+HISTORY_DAYS = 30  # How far back a query about the incident's own subject may read, unless the operator says otherwise.
 QUERY_TIMEOUT = 300
 
 
@@ -86,7 +87,8 @@ def settings(data):
         raise ValueError("cloud_logs needs athena_databases, log_groups, cloudtrail or guardduty")
     limits = {}
     for key, default, most in (("max_scan_gb", 150, 5000), ("queries", 4, 8), ("rounds", 2, 3), ("rows", MAX_ROWS, 500),
-                               ("query_minutes", QUERY_TIMEOUT // 60, 15), ("max_tables", MAX_TABLES, 200), ("max_log_groups", MAX_GROUPS, 500)):
+                               ("query_minutes", QUERY_TIMEOUT // 60, 15), ("max_tables", MAX_TABLES, 200), ("max_log_groups", MAX_GROUPS, 500),
+                               ("history_days", HISTORY_DAYS, 400)):
         limits[key] = data.get(key, default)
         if not isinstance(limits[key], int) or isinstance(limits[key], bool) or not 1 <= limits[key] <= most:
             raise ValueError(f"cloud_logs.{key} must be an integer between 1 and {most}")
