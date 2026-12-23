@@ -184,6 +184,72 @@ class IndicatorsTest(StoreTestCase):
         self.assertEqual(len(store.indicators(self.config)["api-mapping"]), 7)
 
 
+class KnownIndicatorsTest(StoreTestCase):
+    def lines(self, reference, *values):
+        return "\n## Indicators\n\n" + "".join(f"- {reference} | {kind} | {value}\n" for kind, value in values)
+
+    def staged(self):
+        path = self.config.workspace / gate.KNOWN
+        return path.read_text() if path.exists() else None
+
+    def test_next_scan_gets_the_indicators_as_a_protected_input(self):
+        self.scan("12:30", ("api-mapping", "new, low, verified"),
+                  extra=self.lines("api-mapping", ("user-agent", "ExampleClient/1.0"), ("ip", "192.0.2.20"), ("ip", "192.0.2.10")))
+        self.assertIsNone(self.staged())
+        self.assertIn("\nknown_indicators: none\n", self.agent.call_args.args[0][-1])
+        self.scan("13:30", ("api-mapping", "recurring, low, verified"))
+        self.assertIn("\nknown_indicators: known-indicators.md\n", self.agent.call_args.args[0][-1])
+        self.assertEqual(self.staged(), (
+            "# Known indicators\n\n## Items\n\nreference | severity | state | operator verdict | last evidence (UTC) | recorded by\n\n"
+            "- `api-mapping` | low | open | none | 2026-11-28T12:30:00Z | this scan\n\n"
+            "## Indicators\n\nreference | kind | value\n\n- `api-mapping` | ip | 192.0.2.20\n- `api-mapping` | ip | 192.0.2.10\n"
+            "- `api-mapping` | user-agent | ExampleClient/1.0\n"))
+        self.assertIn(f"Write({gate.KNOWN})", gate.permissions(set(), set(), "/home")["deny"])
+        self.config = dataclasses.replace(self.config, recheck_days=0)
+        self.scan("14:30")
+        self.assertIsNone(self.staged())
+
+    def test_state_verdict_and_age_decide_what_is_rechecked(self):
+        names = ("open-item", "benign-item", "closed-item", "attack-item")
+        self.scan("12:30", *((name, "new, low, verified") for name in names),
+                  extra="".join(self.lines(name, ("ip", f"192.0.2.{number}")) for number, name in enumerate(names, 1)))
+        now = parse_utc("2026-11-28T13:00:00Z")
+        store.triage(self.config, "benign-item", "benign", "", now)
+        store.triage(self.config, "attack-item", "attack", "", now)
+        self.scan("13:30", ("closed-item", "recurring, low, verified (closed)"), ("attack-item", "recurring, low, verified (closed)"))
+        known = lambda clock: store.known_indicators(self.config, parse_utc(clock))[0]
+        text = known("2026-11-28T14:30:00Z")
+        self.assertEqual([name for name in names if name in text], ["open-item", "attack-item"])
+        self.assertLess(text.index("attack-item"), text.index("open-item"))
+        self.scan("12:30", day=30)
+        scanner.investigate(self.config, parse_utc("2026-12-08T12:30:00Z"))
+        self.assertEqual(self.incident("open-item")[3], "expired")
+        self.assertIn("`open-item` | low | expired", known("2026-12-08T13:30:00Z"))
+        self.assertEqual(known("2026-12-29T12:30:00Z"), "")
+
+    def test_scoped_scan_also_gets_the_full_scan_items(self):
+        self.scan("12:30", ("api-mapping", "new, low, verified"), ("known-tester", "new, low, verified"),
+                  extra=self.lines("api-mapping", ("ip", "192.0.2.20")) + self.lines("known-tester", ("ip", "192.0.2.30")))
+        full, self.config = self.config, dataclasses.replace(self.config, services=("storefront*",))
+        text = store.known_indicators(self.config, parse_utc("2026-11-28T13:30:00Z"))[0]
+        self.assertIn("- `api-mapping` | low | open | none | 2026-11-28T12:30:00Z | full scan\n", text)
+        store.triage(full, "known-tester", "benign", "", parse_utc("2026-11-28T13:00:00Z"))
+        self.assertNotIn("known-tester", store.known_indicators(self.config, parse_utc("2026-11-28T13:30:00Z"))[0])
+        store.keep_subjects(self.config, "a.md", [("scoped-only", "ip", "192.0.2.40")])
+        self.assertNotIn("scoped-only", store.known_indicators(full, parse_utc("2026-11-28T13:30:00Z"))[0])
+
+    def test_values_are_capped_and_the_rest_is_counted(self):
+        self.scan("12:30", *((f"pool-{number:02}", "new, low, verified") for number in range(20)),
+                  extra="".join(self.lines(f"pool-{number:02}", *(("ip", f"198.51.100.{last}") for last in range(30))) for number in range(20)))
+        text, left = store.known_indicators(self.config, parse_utc("2026-11-28T13:30:00Z"))
+        self.assertEqual((text.count("| ip |"), left), (300, 300))
+
+    def test_unreadable_store_leaves_the_scan_without_them(self):
+        with patch.object(store, "known_indicators", side_effect=sqlite3.OperationalError("locked")), redirect_stderr(io.StringIO()):
+            self.scan("12:30")
+        self.assertEqual(len(self.published()), 1)
+
+
 class SlackByChangeTest(StoreTestCase):
     def setUp(self):
         super().setUp()

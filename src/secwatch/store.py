@@ -403,6 +403,53 @@ def verdicts(config, now, days=30):
                    for reference, verdict, at, note in rows)
 
 
+KNOWN_PER_KIND = 20  # Values of one kind that one incident may have rechecked, the most recently reported first.
+KNOWN_VALUES = 300  # Values rechecked in one scan.
+
+
+def known_indicators(config, end):
+    """What a scan ending at `end` rechecks, as a Markdown input for the agent. Return (text, values left out).
+
+    Incidents that are open, expired or called an attack, with evidence in the last `recheck_days`. An
+    expired one stays: its reminders ended, but its actor may come back. A scoped scan also gets those
+    of the full scan, because an actor crosses services. A benign verdict in either keeps a reference out.
+    """
+    if not config.recheck_days:
+        return "", 0
+    since, items, benign = (end - timedelta(days=config.recheck_days)).strftime(UTC_FORMAT), {}, set()
+    with closing(connect(config)) as database:
+        for scope in dict.fromkeys((config.scope, "")):
+            for reference, severity, state, evidence in database.execute(
+                    "SELECT reference, severity, state, last_evidence FROM incidents WHERE scope=? AND last_evidence>=?",
+                    (scope, since)).fetchall():
+                verdict = _verdict(database, scope, reference)
+                if verdict == "benign":
+                    benign.add(reference)
+                if reference in items or (state == "closed" and verdict != "attack"):
+                    continue
+                values, counts = [], {}
+                for kind, value in database.execute("SELECT system, value FROM subjects WHERE scope=? AND reference=? "
+                                                    "ORDER BY last_report DESC, rowid", (scope, reference)):
+                    counts[kind] = counts.get(kind, 0) + 1
+                    values.append((kind, value, counts[kind] <= KNOWN_PER_KIND))
+                if values:
+                    items[reference] = (verdict != "attack", -RANK[severity], evidence, state, verdict,
+                                        "this scan" if scope == config.scope else "full scan", severity, values)
+    kept, lines, left = [], [], 0
+    chosen = sorted((item for item in items.items() if item[0] not in benign), key=lambda item: item[1][2], reverse=True)
+    for reference, (_, _, evidence, state, verdict, origin, severity, values) in sorted(chosen, key=lambda item: item[1][:2]):
+        fitting = [(kind, value) for kind, value, fits in values if fits][:KNOWN_VALUES - len(lines)]
+        left += len(values) - len(fitting)
+        if fitting:
+            kept.append(f"- `{reference}` | {severity} | {state} | {verdict or 'none'} | {evidence} | {origin}\n")
+            lines += [(kind, f"- `{reference}` | {kind} | {value}\n") for kind, value in fitting]
+    if not kept:
+        return "", left
+    return ("## Items\n\nreference | severity | state | operator verdict | last evidence (UTC) | recorded by\n\n" + "".join(kept)
+            + "\n## Indicators\n\nreference | kind | value\n\n"
+            + "".join(line for _, line in sorted(lines, key=lambda line: line[0]))), left
+
+
 def gaps(config, since):
     """Intervals after `since` that no published report reviewed, oldest first, as (start, end) datetimes.
 

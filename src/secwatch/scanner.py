@@ -75,6 +75,18 @@ def operator_verdicts(config, end):
     return {gate.VERDICTS: "# Operator verdicts\n\nreference | verdict | decided (UTC) | note\n\n" + lines} if lines else {}
 
 
+def known_indicators(config, end):
+    """The agent's list of indicators to recheck, or {} when there is none or the store cannot be read."""
+    try:
+        text, left = store.known_indicators(config, end)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not read: {error}", file=sys.stderr)
+        return {}
+    if left:
+        print(f"Known indicators: {left} value(s) over the limit are not rechecked")
+    return {gate.KNOWN: "# Known indicators\n\n" + text} if text else {}
+
+
 def remember(config, target, subjects):
     """Record the published report in the incident store. Return the Slack lines for its incident changes,
     or None when the store failed, so the caller reports as if there were no store."""
@@ -139,18 +151,21 @@ def gather(config, agent, servers, tools, start, end):
         return ""
 
 
-def examine(config, start, end, previous, experiment=False, gap=None, collecting=False, verdicts=True):
-    """One gated agent run for a window. Return the validated draft and what the audit saw."""
+def examine(config, start, end, previous, experiment=False, gap=None, collecting=False, history=True):
+    """One gated agent run for a window. Return the validated draft and what the audit saw.
+
+    Without `history` the agent gets neither the operator's verdicts nor the known indicators.
+    """
     agent = gate.backend(config)
     servers, tools = agent.preflight(config)
     leads = gather(config, agent, servers, tools, start, end) if collecting and config.collect else ""
-    inputs = {**agent.files(servers, tools, Path.home()), **(operator_verdicts(config, end) if verdicts else {})}
+    inputs = {**agent.files(servers, tools, Path.home()), **({**operator_verdicts(config, end), **known_indicators(config, end)} if history else {})}
     if leads:
         inputs[gate.LEADS] = ("# Leads\n\nid | kind | query or rule | key | interval (UTC) | observed | usual | score\n\n"
                               + leads)
     gate.stage(config.workspace, playbook_files(config), previous, inputs)
     stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout, experiment, gap,
-                                              config.services, gate.VERDICTS in inputs, bool(leads)), tools)
+                                              config.services, gate.VERDICTS in inputs, bool(leads), gate.KNOWN in inputs), tools)
     calls, reads, blocked = gate.audit(stream, config.workspace, agent)
     if not gate.draft_exists(config.workspace):
         raise gate.GateError(f"The agent ended without writing {gate.DRAFT}, after {calls} tool calls and {reads} Datadog reads. "
@@ -167,7 +182,7 @@ def examine(config, start, end, previous, experiment=False, gap=None, collecting
     return Examined(draft, subjects, removed, body, through, status, calls, reads, blocked)
 
 
-def instructions(start, end, previous, budget, experiment=True, gap=None, services=(), verdicts=False, leads=False):
+def instructions(start, end, previous, budget, experiment=True, gap=None, services=(), verdicts=False, leads=False, known=False):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
@@ -176,6 +191,7 @@ def instructions(start, end, previous, budget, experiment=True, gap=None, servic
         f"service_scope: {' '.join(services) or 'all'}\n"
         f"operator_verdicts: {gate.VERDICTS if verdicts else 'none'}\n"
         f"leads: {gate.LEADS if leads else 'none'}\n"
+        f"known_indicators: {gate.KNOWN if known else 'none'}\n"
     )
 
 
@@ -452,7 +468,7 @@ def backfill(config, now):
 def evaluate(config, case):
     """Run the agent on one eval case and judge the draft. Nothing is published. Return (results, draft path)."""
     scoped = dataclasses.replace(config, services=case["services"], collect=False)
-    found = examine(scoped, case["start"], case["end"], None, verdicts=False)
+    found = examine(scoped, case["start"], case["end"], None, history=False)
     target = private_dir(config.state_dir / "evals" / case["name"]) / f"{evals.stamp()}.md"
     write_private(target, found.draft)
     return evals.judge(found.body, case), target
