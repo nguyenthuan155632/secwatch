@@ -2,8 +2,9 @@
 
 import unittest
 
-from secwatch.report import (brief_findings, finding_headings, parse_utc, privacy_issue, read_header, slack_summary, thread_summary,
+from secwatch.report import (NETWORK_KINDS, brief_findings, finding_headings, parse_utc, privacy_issue, read_header, slack_summary, thread_summary,
                              validate)
+from secwatch.scanner import PLAYBOOK
 
 HEADER = ("---\nwindow_start_utc: 2026-11-28T05:41:44Z\nwindow_end_utc: 2026-11-28T06:15:47Z\n"
           "reviewed_through_utc: {through}\nscan_status: {status}\n---\n\n")
@@ -143,6 +144,14 @@ class BriefFindingsTest(unittest.TestCase):
         message = slack_summary(body, START, END, END, "complete", REPORT)
         self.assertLess(len(message), 4000)
         self.assertIn("…(see the report for the rest)\n\n*Report*", message)
+
+    def test_lines_as_the_playbook_writes_them_are_read(self):
+        playbook = (PLAYBOOK / "playbook.md").read_text(encoding="utf-8")
+        lines = playbook.split("directly under its heading, with these five lines")[1].split("```")[1].strip()
+        text = brief_findings("## Findings\n\n### api-mapping — new, low, verified\n\n" + lines + "\n")
+        self.assertEqual([line.split(":")[0].strip() for line in text.splitlines()[1:]], ["What", "Next step", "Who"])
+        for kind in NETWORK_KINDS:
+            self.assertIn(f"`{kind}`", playbook)
 
     def test_unavailable_scan_lists_nothing(self):
         body = self.body("a-low — new, low, verified") + "## Coverage issue\n\nTimed out.\n"

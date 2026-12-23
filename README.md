@@ -199,7 +199,7 @@ Exit status is `0` on success. On failure the command prints one line to stderr 
 - **Known items.** Every scan rechecks the indicators of earlier findings and reports each as `Seen`, `Not seen`, `Growing`, `Stopped` or `Unchanged` under `## Known items`. It covers incidents that are open, expired or that you called an attack, for `recheck_days` after their last evidence. A scoped scan also rechecks those of the full scan. A benign verdict ends the recheck.
 - **Slack thread**: right after the main message is delivered, the runner replies in its thread with the report's `## Plain summary`. It is a short, readable note for non-specialists: a bold one-line verdict, numbered security issues with next steps, other (non-security) problems by service, one paragraph covering the areas that looked normal, blind spots, and what is still being watched. Playbook section 9 sets the style. If a report has no such section, or the reply fails, the scan still counts as successful and the log says why.
 - **Reminders are time-boxed.** An unresolved medium or high item is repeated in Slack for 24 hours after its last new evidence. After that it stays only in the report's Watchlist, and it is dropped as `expired unresolved` after 7 days. Its indicators are still rechecked. A new event on the same subject reopens it.
-- **Reports** in `~/.local/state/secwatch/reports/` are named by scan end time in JST, for example `2026-11-28T220609+0900.md`. Each contains Summary, Coverage, Findings, Watchlist, Outstanding coverage and Method state.
+- **Reports** in `~/.local/state/secwatch/reports/` are named by scan end time in JST, for example `2026-11-28T220609+0900.md`. Each contains Summary, Coverage, Findings, Known items, Watchlist, Outstanding coverage and Method state. Every finding starts with five lines: Who, What, Why it matters, Likely explanation and Next step. Next step is an action for a person; the agent changes nothing.
 - **Log** of runner output, one `Published …` line per scan, goes to the file set in the launchd plist. The default is `~/Library/Logs/secwatch.log`.
 - Each Slack failure message has a specific runbook entry in [operations](docs/operations.md#slack-messages-and-what-to-do).
 
@@ -248,7 +248,7 @@ Nothing changes automatically. Log content is attacker-influenced, so a person a
 
 4. To disable or roll back a rule, remove it from that file. The next scan uses the updated file.
 
-Keep at most three active rules. The runner does not enforce this limit, so check it when you review a rule change. Query notes that are not rules, such as field meanings, belong in `~/.config/secwatch/playbook/datadog-queries.md`, which replaces the packaged copy in the same way.
+Keep at most three active rules. The runner does not enforce this limit, so check it when you review a rule change. Query notes that are not rules, such as field meanings, belong in `~/.config/secwatch/playbook/datadog-queries.md`, which replaces the packaged copy in the same way. List checks under its **Standing checks** heading to get one line per check, ending in `OK` or `Flag`, in the Coverage section of every report.
 
 Only these two site files can be overridden. `playbook.md` and `run-instructions.md` are the contract between the runner and the agent, so they change only with a new release. Keep `~/.config/secwatch/playbook/` in git (without `slack.token`) so every rule change is reviewed and can be reverted.
 
