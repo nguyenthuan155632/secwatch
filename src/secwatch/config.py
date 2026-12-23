@@ -30,8 +30,9 @@ MAX_SERVICE_PATTERNS = 20
 KEYS = {"slack_channel", "agent", "workspace", "agent_timeout_minutes", "state_dir", "model", "settle_minutes",
         "experiment_interval_hours", "claude_path", "claude_model", "datadog_mcp_url",
         "max_window_hours", "slack_mode", "collect", "collect_model", "investigate", "investigate_minutes", "investigate_hours",
-        "investigate_severity", "history_days", "cloud_logs"}
+        "investigate_severity", "history_days", "cloud_logs", "indicators", "recheck_days", "alert_severity"}
 SLACK_MODES = ("every-scan", "changes")
+INDICATOR_LEVELS = ("store", "report", "slack")  # Each level includes the ones before it.
 HEARTBEAT = 24 * 3600  # In `changes` mode a quiet scanner still posts this often, so silence means trouble.
 
 
@@ -63,6 +64,9 @@ class Config:
     history_days: int = 7  # How far back an investigation reads Datadog for the incident's own subjects: what Datadog keeps.
     investigate_severity: str = "medium"  # The least severity a scan investigates by itself: medium or high.
     cloud_logs: object = None  # Which cloud logs an investigation may query. None means Datadog only.
+    indicators: str = "store"  # Where a finding's addresses, agent strings and IDs may go: see INDICATOR_LEVELS.
+    alert_severity: str = "medium"  # The least severity whose verified incident changes are announced in Slack.
+    recheck_days: int = 30  # How long after its last evidence an incident's indicators are rechecked. 0 turns it off.
 
     @property
     def playbook_overrides(self):
@@ -191,6 +195,15 @@ def load(config_dir=CONFIG_DIR, home=None):
     least = data.get("investigate_severity", "medium")
     if least not in ("medium", "high"):
         raise ValueError("investigate_severity must be medium or high")
+    indicators = data.get("indicators", INDICATOR_LEVELS[0])
+    if indicators not in INDICATOR_LEVELS:
+        raise ValueError(f"indicators must be one of: {', '.join(INDICATOR_LEVELS)}")
+    alert = data.get("alert_severity", "medium")
+    if alert not in ("low", "medium"):
+        raise ValueError("alert_severity must be low or medium")
+    recheck = data.get("recheck_days", 30)
+    if not isinstance(recheck, int) or isinstance(recheck, bool) or not 0 <= recheck <= 365:
+        raise ValueError("recheck_days must be an integer between 0 and 365; 0 turns the recheck off")
     cloud_logs = cloud.settings(data.get("cloud_logs"))
     workspace = Path(data.get("workspace", DEFAULT_WORKSPACE)).expanduser().absolute()
     home = Path(home or Path.home()).resolve()
@@ -222,4 +235,7 @@ def load(config_dir=CONFIG_DIR, home=None):
         history_days=history,
         investigate_severity=least,
         cloud_logs=cloud_logs,
+        indicators=indicators,
+        recheck_days=recheck,
+        alert_severity=alert,
     )

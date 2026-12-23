@@ -5,7 +5,7 @@ Field semantics and query patterns observed in this deployment's production tele
 ## Connector
 
 - Server `datadog` (`https://mcp.datadoghq.com/v1/mcp`). Main log tools are `analyze_datadog_logs` (DDSQL) and `search_datadog_logs`. Only read tools are permitted. The runner lists them in `READ_TOOLS` in `gate.py`.
-- Security Signals, security findings and threat-intelligence indicators are readable only when the MCP URL requests the `security` toolset (`…/v1/mcp?toolsets=core,security`). Without it no Signals reader is exposed and Signals stays out of the assigned checks. See playbook section 4.
+- Security Signals, security findings and threat-intelligence indicators are readable only when the MCP URL requests the `security` toolset (`…/v1/mcp?toolsets=core,security`). Without it no Signals reader is exposed and Signals stays out of the assigned checks. AppSec attributes on spans are readable either way. See playbook section 4.
 
 ## Sources
 
@@ -30,3 +30,7 @@ Field semantics and query patterns observed in this deployment's production tele
 - Group on the raw string. The parsed browser family puts a truncated or hand-typed browser string in the same group as real browsers.
 - To see what such a client wrote, take the trace IDs of its requests and group the other spans of those traces by operation and resource. Database inserts and object-store writes in them are its effects. The same join shows which tables its reads touched.
 - Spans are sampled, so these counts are floors. Use them to name the signature, then count on the request log when it carries the user agent.
+
+## Standing checks
+
+Checks that every scan runs and answers by name. Write one bullet per check: a short name, the query or condition, and what makes it a flag, for example `- admin-signin-abroad: sign-ins of staff accounts by country. Flag any country outside the usual list.` Each check gets one line in the report's Coverage section that ends in `OK` or `Flag`. Leave the list empty when you have none.

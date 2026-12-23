@@ -20,8 +20,8 @@ from pathlib import Path
 
 from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, schedule, store
 from secwatch.config import HEARTBEAT
-from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
-                             slack_summary, split_private, thread_summary, validate, without_ips)
+from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, indicators_section, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
+                             slack_summary, slug, split_indicators, thread_summary, validate, without_ips)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
@@ -75,6 +75,18 @@ def operator_verdicts(config, end):
     return {gate.VERDICTS: "# Operator verdicts\n\nreference | verdict | decided (UTC) | note\n\n" + lines} if lines else {}
 
 
+def known_indicators(config, end):
+    """The agent's list of indicators to recheck, or {} when there is none or the store cannot be read."""
+    try:
+        text, left = store.known_indicators(config, end)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not read: {error}", file=sys.stderr)
+        return {}
+    if left:
+        print(f"Known indicators: {left} value(s) over the limit are not rechecked")
+    return {gate.KNOWN: "# Known indicators\n\n" + text} if text else {}
+
+
 def remember(config, target, subjects):
     """Record the published report in the incident store. Return the Slack lines for its incident changes,
     or None when the store failed, so the caller reports as if there were no store."""
@@ -85,6 +97,24 @@ def remember(config, target, subjects):
     except (OSError, sqlite3.Error) as error:
         print(f"Incident store not updated: {error}", file=sys.stderr)
         return None
+
+
+def slack_view(config, found=None):
+    """What `slack_summary` needs beyond the report: the raw values Slack may show, when the operator allows
+    that, and the references called benign. `found` are the indicators of the scan at hand, otherwise the
+    stored ones are used. Without a readable store the message shows less, never more."""
+    view = {"indicators": None, "muted": ()}
+    if config.indicators == "slack" and found is not None:
+        view["indicators"] = {}
+        for reference, kind, value in found:
+            view["indicators"].setdefault(slug(reference), []).append((kind, value))
+    try:
+        view["muted"] = store.muted(config)
+        if config.indicators == "slack" and found is None:
+            view["indicators"] = store.indicators(config)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not read: {error}", file=sys.stderr)
+    return view
 
 
 def quiet(config, status, changes, notable):
@@ -139,31 +169,38 @@ def gather(config, agent, servers, tools, start, end):
         return ""
 
 
-def examine(config, start, end, previous, experiment=False, gap=None, collecting=False, verdicts=True):
-    """One gated agent run for a window. Return the validated draft and what the audit saw."""
+def examine(config, start, end, previous, experiment=False, gap=None, collecting=False, history=True):
+    """One gated agent run for a window. Return the validated draft and what the audit saw.
+
+    Without `history` the agent gets neither the operator's verdicts nor the known indicators.
+    """
     agent = gate.backend(config)
     servers, tools = agent.preflight(config)
     leads = gather(config, agent, servers, tools, start, end) if collecting and config.collect else ""
-    inputs = {**agent.files(servers, tools, Path.home()), **(operator_verdicts(config, end) if verdicts else {})}
+    inputs = {**agent.files(servers, tools, Path.home()), **({**operator_verdicts(config, end), **known_indicators(config, end)} if history else {})}
     if leads:
         inputs[gate.LEADS] = ("# Leads\n\nid | kind | query or rule | key | interval (UTC) | observed | usual | score\n\n"
                               + leads)
     gate.stage(config.workspace, playbook_files(config), previous, inputs)
     stream = gate.invoke(config, instructions(start, end, previous, config.agent_timeout, experiment, gap,
-                                              config.services, gate.VERDICTS in inputs, bool(leads)), tools)
+                                              config.services, gate.VERDICTS in inputs, bool(leads), gate.KNOWN in inputs), tools)
     calls, reads, blocked = gate.audit(stream, config.workspace, agent)
     if not gate.draft_exists(config.workspace):
         raise gate.GateError(f"The agent ended without writing {gate.DRAFT}, after {calls} tool calls and {reads} Datadog reads. "
                              f"Its closing message: {gate.closing(stream)}")
-    draft, subjects = split_private(gate.read_draft(config.workspace))
+    draft, subjects, dropped = split_indicators(gate.read_draft(config.workspace))
+    if dropped:
+        print(f"Indicators: {dropped} line(s) not in the expected form were dropped", file=sys.stderr)
     draft, removed = redact(draft, runner_secrets(config))
+    if subjects and config.indicators != "store":
+        draft += indicators_section(subjects)
     body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
     if through > start and not reads:
         raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
     return Examined(draft, subjects, removed, body, through, status, calls, reads, blocked)
 
 
-def instructions(start, end, previous, budget, experiment=True, gap=None, services=(), verdicts=False, leads=False):
+def instructions(start, end, previous, budget, experiment=True, gap=None, services=(), verdicts=False, leads=False, known=False):
     return (PLAYBOOK / "run-instructions.md").read_text(encoding="utf-8") + (
         f"\nwindow_start_utc: {start.strftime(UTC_FORMAT)}\nwindow_end_utc: {end.strftime(UTC_FORMAT)}\n"
         f"previous_report: {gate.PREVIOUS if previous else 'none'}\ndraft_path: {gate.DRAFT}\n"
@@ -172,6 +209,7 @@ def instructions(start, end, previous, budget, experiment=True, gap=None, servic
         f"service_scope: {' '.join(services) or 'all'}\n"
         f"operator_verdicts: {gate.VERDICTS if verdicts else 'none'}\n"
         f"leads: {gate.LEADS if leads else 'none'}\n"
+        f"known_indicators: {gate.KNOWN if known else 'none'}\n"
     )
 
 
@@ -311,7 +349,8 @@ def finish(config, found, target, start, end, gap=None, title=""):
         build_dashboard(config)
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f"Dashboard not updated: {error}", file=sys.stderr)
-    message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services)
+    view = slack_view(config, found.subjects)
+    message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services, **view)
     if changes:
         message += "\n\n*Incident changes*\n" + "\n".join(f"• {line}" for line in changes)
     if found.removed:
@@ -325,7 +364,7 @@ def finish(config, found, target, start, end, gap=None, title=""):
         message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
                     f"{config.max_window // 3600} h old (`max_window_hours`). `secwatch scan --backfill` reviews it.")
     message += schedule.scope_note(config, end)
-    reply = thread_summary(found.body)
+    reply = thread_summary(found.body, view["indicators"])
     if not config.slack:
         print("Slack not posted (--no-slack). Read the result with `secwatch show` or `secwatch dashboard --open`.")
         return
@@ -449,7 +488,7 @@ def backfill(config, now):
 def evaluate(config, case):
     """Run the agent on one eval case and judge the draft. Nothing is published. Return (results, draft path)."""
     scoped = dataclasses.replace(config, services=case["services"], collect=False)
-    found = examine(scoped, case["start"], case["end"], None, verdicts=False)
+    found = examine(scoped, case["start"], case["end"], None, history=False)
     target = private_dir(config.state_dir / "evals" / case["name"]) / f"{evals.stamp()}.md"
     write_private(target, found.draft)
     return evals.judge(found.body, case), target
@@ -556,10 +595,16 @@ def show(config, name=None):
     text = report.read_text(encoding="utf-8")
     start, end, through, status = read_header(text)
     body = text.split("\n---\n", 1)[1].strip()
-    print(slack_summary(body, start, end, through, status, display(report), config.services))
-    reply = thread_summary(body)
+    view = slack_view(config)
+    print(slack_summary(body, start, end, through, status, display(report), config.services, **view))
+    reply = thread_summary(body, view["indicators"])
     if reply:
         print("\n" + reply)
+    found = store.indicators(config, {row[0] for row in store.sightings(body)})
+    if found:
+        print("\nIndicators (from the local store)")
+        for reference, values in found.items():
+            print("\n".join([f"  {reference}", *(f"    {kind:<22} {value}" for kind, value in values)]))
 
 
 def run(config, backfilling=False, suggesting=False, investigating=None, cloud=True, hours=None):

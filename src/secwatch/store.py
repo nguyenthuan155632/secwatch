@@ -3,8 +3,8 @@
 The published reports stay the source of truth, and the header of the latest one is still the only
 coverage checkpoint. The store is built from them: every finding heading becomes a sighting of an
 incident, keyed by its reference, so an incident keeps one identity and one history across scans.
-Two things live only here, because a report must not hold them: the raw identifiers behind a
-finding, for the operator to act on, and the operator's own verdicts.
+Two things live only here: the operator's own verdicts, and, unless `indicators` says otherwise, the
+raw values behind a finding (addresses, agent strings, callback domains, account IDs) to act on.
 
 A store failure never fails a scan. The runner then reports as if no store existed.
 """
@@ -15,7 +15,7 @@ import sqlite3
 from contextlib import closing
 from datetime import timedelta
 
-from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header
+from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header, read_heading, slug, split_indicators
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -57,41 +57,21 @@ CREATE TABLE IF NOT EXISTS labels (
 """
 RANK = {"low": 1, "medium": 2, "high": 3}
 VERDICTS = ("attack", "benign", "unsure")
-REFERENCE = re.compile(r"[a-z0-9][a-z0-9-]{2,79}")
 EXPIRY = timedelta(days=7)  # Playbook section 7: an item without new evidence for this long is dropped.
 FINDINGS = re.compile(r"^## Findings[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
-# Changes worth an operator's attention, when the incident is verified and at least medium.
+# Changes worth an operator's attention, when the incident is verified and at least `alert_severity`.
 ALERTING = ("opened", "reopened", "escalated", "verified")
-
-
-def slug(text):
-    """A reference as a stable key: older reports wrote the same reference with spaces or capitals."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:80]
 
 
 def sightings(body):
     """Yield (reference, phase, severity, verified, note) for each finding heading that states a severity.
-
-    Every field has passed a strict pattern or comes from a fixed word list, so report text, which
-    may echo attacker-controlled telemetry, cannot reach the store or the operator's terminal as is.
-    """
-    section = FINDINGS.search(body)
-    seen = set()
+    A reference counts once."""
+    section, seen = FINDINGS.search(body), set()
     for heading in re.findall(r"^### (.+)$", section[1] if section else "", re.M):
-        parts = re.split(r"\s[—–-]\s", heading)
-        if len(parts) < 2:
-            continue
-        reference = slug(" ".join(parts[:-1]))
-        notes = " ".join(re.findall(r"\((.*?)\)", parts[-1])).lower()
-        words = set(re.findall(r"[a-z]+", re.sub(r"\(.*?\)", "", parts[-1]).lower()))
-        severity = [level for level in ("high", "medium", "low") if level in words]
-        if not severity or not REFERENCE.fullmatch(reference) or reference in seen:
-            continue
-        seen.add(reference)
-        phase = next((word for word in ("escalating", "new", "recurring") if word in words), None)
-        verified = 0 if "unverified" in words else 1 if "verified" in words else None
-        note = "closed" if "closed" in notes or "closed" in words else "quiet" if "no new evidence" in notes else ""
-        yield reference, phase, severity[0], verified, note
+        found = read_heading(heading)
+        if found and found[0] not in seen:
+            seen.add(found[0])
+            yield found
 
 
 def path(config):
@@ -121,6 +101,7 @@ def _ingest(database, scope, name, text):
     at = end.strftime(UTC_FORMAT)
     database.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)",
                      (scope, name, start.strftime(UTC_FORMAT), at, through.strftime(UTC_FORMAT), status))
+    _keep(database, scope, name, split_indicators(text)[1])  # A report holds them only when the operator chose so.
     changes = []
     for reference, phase, severity, verified, note in sightings(text.split("\n---\n", 1)[1]):
         database.execute("INSERT INTO sightings VALUES (?,?,?,?,?,?,?)",
@@ -190,7 +171,7 @@ def sync(config):
 def alerting(config, changes):
     """The changes an operator should hear about, as lines for Slack.
 
-    A change counts when the incident is verified and at least medium afterwards. An incident the
+    A change counts when the incident is verified and at least `alert_severity` afterwards. An incident the
     operator marked benign stays quiet until its severity rises.
     """
     lines = []
@@ -198,7 +179,7 @@ def alerting(config, changes):
         for reference, change, detail in changes:
             row = database.execute("SELECT severity, verified FROM incidents WHERE scope=? AND reference=?",
                                    (config.scope, reference)).fetchone()
-            if change not in ALERTING or not row or not row[1] or RANK[row[0]] < RANK["medium"]:
+            if change not in ALERTING or not row or not row[1] or RANK[row[0]] < RANK[config.alert_severity]:
                 continue
             if _verdict(database, config.scope, reference) == "benign" and change != "escalated":
                 continue
@@ -212,15 +193,46 @@ def _verdict(database, scope, reference):
     return row[0] if row else ""
 
 
+def _keep(database, scope, report, subjects):
+    # Report names sort by time, so a backfilled or rebuilt report widens the range in either direction.
+    database.executemany("INSERT INTO subjects VALUES (?,?,?,?,?,?) ON CONFLICT (scope, reference, system, value) DO UPDATE "
+                         "SET first_report=min(first_report, excluded.first_report), "
+                         "last_report=max(last_report, excluded.last_report)",
+                         [(scope, slug(reference), kind, value, report, report) for reference, kind, value in subjects])
+
+
+def muted(config):
+    """References whose latest operator verdict is benign."""
+    with closing(connect(config)) as database:
+        return {reference for (reference,) in database.execute("SELECT DISTINCT reference FROM labels WHERE scope=?", (config.scope,))
+                if _verdict(database, config.scope, reference) == "benign"}
+
+
 def keep_subjects(config, report, subjects):
-    """Save the raw identifiers the runner took out of a draft. Return how many are new."""
+    """Save the indicators the runner took out of a draft."""
     with closing(connect(config)) as database, database:
-        before = database.total_changes
-        for reference, system, value in subjects:
-            database.execute("INSERT INTO subjects VALUES (?,?,?,?,?,?) ON CONFLICT (scope, reference, system, value) "
-                             "DO UPDATE SET last_report=?",
-                             (config.scope, slug(reference), system, value, report, report, report))
-        return database.total_changes - before
+        _keep(database, config.scope, report, subjects)
+
+
+def indicators(config, references=None):
+    """{reference: [(kind, value)]} of every incident that has any, or of `references`. The latest come first,
+    in the order the report gave them."""
+    found = {}
+    with closing(connect(config)) as database:
+        for reference, kind, value in database.execute("SELECT reference, system, value FROM subjects WHERE scope=? "
+                                                       "ORDER BY system, last_report DESC, rowid", (config.scope,)):
+            if references is None or reference in references:
+                found.setdefault(reference, []).append((kind, value))
+    return found
+
+
+def brief(values, shown=3, width=120):
+    """Indicators on one line: the first few of each kind, then how many more there are."""
+    kinds = {}
+    for kind, value in values:
+        kinds.setdefault(kind, []).append(value if len(value) <= width else value[:width] + "…")
+    return " · ".join(f"{kind} {', '.join(found[:shown])}" + (f" +{len(found) - shown} more" if len(found) > shown else "")
+                      for kind, found in sorted(kinds.items(), key=lambda item: item[0] != "ip"))
 
 
 def incidents(config, everything=False):
@@ -356,7 +368,7 @@ def resolve(config, text):
                                          "last_evidence, sightings FROM incidents WHERE scope=? AND reference=?",
                                          key).fetchone(),
             "subjects": database.execute("SELECT system, value, first_report, last_report FROM subjects WHERE "
-                                         "scope=? AND reference=? ORDER BY system, value", key).fetchall(),
+                                         "scope=? AND reference=? ORDER BY system, last_report DESC, rowid", key).fetchall(),
             "changes": database.execute("SELECT at, change, detail, report FROM changes WHERE scope=? AND "
                                         "reference=? ORDER BY id", key).fetchall(),
             "labels": database.execute("SELECT at, verdict, note FROM labels WHERE scope=? AND reference=? "
@@ -376,6 +388,53 @@ def verdicts(config, now, days=30):
             (config.scope, since, config.scope)).fetchall()
     return "".join(f"- `{reference}` | {verdict} | {at}" + (f" | {note}" if note else "") + "\n"
                    for reference, verdict, at, note in rows)
+
+
+KNOWN_PER_KIND = 20  # Values of one kind that one incident may have rechecked, the most recently reported first.
+KNOWN_VALUES = 300  # Values rechecked in one scan.
+
+
+def known_indicators(config, end):
+    """What a scan ending at `end` rechecks, as a Markdown input for the agent. Return (text, values left out).
+
+    Incidents that are open, expired or called an attack, with evidence in the last `recheck_days`. An
+    expired one stays: its reminders ended, but its actor may come back. A scoped scan also gets those
+    of the full scan, because an actor crosses services. A benign verdict in either keeps a reference out.
+    """
+    if not config.recheck_days:
+        return "", 0
+    since, items, benign = (end - timedelta(days=config.recheck_days)).strftime(UTC_FORMAT), {}, set()
+    with closing(connect(config)) as database:
+        for scope in dict.fromkeys((config.scope, "")):
+            for reference, severity, state, evidence in database.execute(
+                    "SELECT reference, severity, state, last_evidence FROM incidents WHERE scope=? AND last_evidence>=?",
+                    (scope, since)).fetchall():
+                verdict = _verdict(database, scope, reference)
+                if verdict == "benign":
+                    benign.add(reference)
+                if reference in items or (state == "closed" and verdict != "attack"):
+                    continue
+                values, counts = [], {}
+                for kind, value in database.execute("SELECT system, value FROM subjects WHERE scope=? AND reference=? "
+                                                    "ORDER BY last_report DESC, rowid", (scope, reference)):
+                    counts[kind] = counts.get(kind, 0) + 1
+                    values.append((kind, value, counts[kind] <= KNOWN_PER_KIND))
+                if values:
+                    items[reference] = (verdict != "attack", -RANK[severity], evidence, state, verdict,
+                                        "this scan" if scope == config.scope else "full scan", severity, values)
+    kept, lines, left = [], [], 0
+    chosen = sorted((item for item in items.items() if item[0] not in benign), key=lambda item: item[1][2], reverse=True)
+    for reference, (_, _, evidence, state, verdict, origin, severity, values) in sorted(chosen, key=lambda item: item[1][:2]):
+        fitting = [(kind, value) for kind, value, fits in values if fits][:KNOWN_VALUES - len(lines)]
+        left += len(values) - len(fitting)
+        if fitting:
+            kept.append(f"- `{reference}` | {severity} | {state} | {verdict or 'none'} | {evidence} | {origin}\n")
+            lines += [(kind, f"- `{reference}` | {kind} | {value}\n") for kind, value in fitting]
+    if not kept:
+        return "", left
+    return ("## Items\n\nreference | severity | state | operator verdict | last evidence (UTC) | recorded by\n\n" + "".join(kept)
+            + "\n## Indicators\n\nreference | kind | value\n\n"
+            + "".join(line for _, line in sorted(lines, key=lambda line: line[0]))), left
 
 
 def gaps(config, since):

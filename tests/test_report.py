@@ -2,8 +2,9 @@
 
 import unittest
 
-from secwatch.report import (finding_headings, parse_utc, privacy_issue, read_header, slack_summary, thread_summary,
+from secwatch.report import (NETWORK_KINDS, brief_findings, finding_headings, parse_utc, privacy_issue, read_header, slack_summary, thread_summary,
                              validate)
+from secwatch.scanner import PLAYBOOK
 
 HEADER = ("---\nwindow_start_utc: 2026-11-28T05:41:44Z\nwindow_end_utc: 2026-11-28T06:15:47Z\n"
           "reviewed_through_utc: {through}\nscan_status: {status}\n---\n\n")
@@ -123,7 +124,47 @@ class SlackPreviewTest(unittest.TestCase):
         self.assertIn("*Next scan*\nResumes at 2026-11-29 00:00:00 JST.", message)
 
 
+class BriefFindingsTest(unittest.TestCase):
+    LINES = "- **What:** {}\n- Next step: block it\n"
+
+    def body(self, *headings, what="ten requests"):
+        return "## Findings\n\n" + "".join(f"### {heading}\n\n{self.LINES.format(what)}\nEvidence.\n\n" for heading in headings)
+
+    def test_only_new_or_escalating_verified_findings_are_listed_most_severe_first(self):
+        text = brief_findings(self.body("a-low — new, low, verified", "b-high — escalating, high, verified", "c-item — recurring, high, verified",
+                                        "d-item — new, high, unverified", "e-item — new, low, verified (closed)", "f-item — new"))
+        self.assertEqual(text, "• `b-high` escalating, high\n    What: ten requests\n    Next step: block it\n"
+                               "• `a-low` new, low\n    What: ten requests\n    Next step: block it")
+        self.assertEqual(brief_findings("## Findings\n\nNone.\n"), "")
+
+    def test_long_lines_and_long_lists_are_cut(self):
+        text = brief_findings(self.body("a-low — new, low, verified", what="x" * 900))
+        self.assertIn("x" * 240 + "…\n", text)
+        body = "## Summary\n\n" + "word " * 400 + "\n\n" + self.body(*(f"item-{n:02} — new, medium, verified" for n in range(60)), what="y" * 200)
+        message = slack_summary(body, START, END, END, "complete", REPORT)
+        self.assertLess(len(message), 4000)
+        self.assertIn("…(see the report for the rest)\n\n*Report*", message)
+
+    def test_lines_as_the_playbook_writes_them_are_read(self):
+        playbook = (PLAYBOOK / "playbook.md").read_text(encoding="utf-8")
+        lines = playbook.split("directly under its heading, with these five lines")[1].split("```")[1].strip()
+        text = brief_findings("## Findings\n\n### api-mapping — new, low, verified\n\n" + lines + "\n")
+        self.assertEqual([line.split(":")[0].strip() for line in text.splitlines()[1:]], ["What", "Next step", "Who"])
+        for kind in NETWORK_KINDS:
+            self.assertIn(f"`{kind}`", playbook)
+
+    def test_unavailable_scan_lists_nothing(self):
+        body = self.body("a-low — new, low, verified") + "## Coverage issue\n\nTimed out.\n"
+        self.assertNotIn("*New or escalating*", slack_summary(body, START, END, START, "unavailable", REPORT))
+
+
 class AddressTest(unittest.TestCase):
+    def test_only_addresses_of_the_indicators_are_kept(self):
+        from secwatch.report import addresses, without_ips
+        keep = addresses({"a": [("ip", "192.0.2.1"), ("ip", "2001:db8::1"), ("cidr", "198.51.100.0/24"), ("user-agent", "203.0.113.1")]})
+        self.assertEqual(without_ips("192.0.2.1 2001:DB8:0::1 198.51.100.0/24 203.0.113.1 192.0.2.11", keep),
+                         "192.0.2.1 2001:DB8:0::1 198.51.100.0/24 [IP in report] [IP in report]")
+
     def test_ipv6_addresses_are_replaced_and_clock_times_are_kept(self):
         from secwatch.report import without_ips
         text = "At 21:30:00 a client at 2001:db8::8a2e:370:7334 and one at 203.0.113.9 probed ::1 until 21:45:10."

@@ -173,7 +173,7 @@ class CollectingScanTest(ScanTestCase):
         self.assertNotIn("accounts", self.leads_seen)
         self.assertIn(f"Write({gate.LEADS})", gate.permissions(set(), set(), "/home")["deny"])
         with patch("secwatch.cli.settings.load", return_value=self.config), redirect_stdout(io.StringIO()) as listing:
-            cli.main(["leads"])
+            cli.main(["leads", "--days", "36500"])  # The fixture has a fixed date.
         self.assertRegex(listing.getvalue(), r"L1 +spike +logs-by-service-status .* 900 +100 +80  storefront / error")
         self.counts = lambda arguments, bucket: {("storefront", "error"): 100, ("accounts", "info"): 5000}
         self.hours(13, 13)
