@@ -107,7 +107,8 @@ def start(config, port=0):
 def run(config, open_page=False):
     store.sync(config)
     server, url = start(config)
-    print(f"Dashboard with triage buttons: {url}\nOnly this machine can open it, and only with this address. Stop with Ctrl-C.")
+    print(f"Dashboard with triage buttons: {url}\nOnly this machine can open it, and only with this address. Stop with Ctrl-C.",
+          flush=True)  # A log file must show the address at once: the server never exits to flush it.
     if open_page:
         subprocess.run(["open", url], check=False)
     try:
