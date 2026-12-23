@@ -27,6 +27,8 @@ SCHEDULE_ACTIONS = ("install", "start", "stop", "status", "remove")
 
 
 def doctor(config):
+    # First, so a failing Datadog or Slack check below cannot hide a dead schedule.
+    print("\n".join(schedule.describe(config, datetime.now(UTC))))
     agent = gate.backend(config)
     servers, tools = agent.preflight(config)
     team, user = notify.check(config.slack_token()) if config.slack else ("", "")
@@ -178,7 +180,7 @@ def main(argv=None):
     parser.add_argument("command", nargs="?", default="scan",
                         choices=("scan", "doctor", "login", "proposals", "services", "incidents", "triage", "investigate",
                                  "resolve", "gaps", "leads", "eval", "show", "dashboard", "schedule"),
-                        help="scan (default) runs one scan; doctor checks the Datadog gate and the Slack token; "
+                        help="scan (default) runs one scan; doctor checks the schedule, the Datadog gate and the Slack token; "
                              "login authenticates Datadog MCP for the isolated workspace; "
                              "proposals lists adaptive experiments and rules ready to promote; "
                              "services lists production service names, filtered by an optional text or pattern; "
@@ -279,6 +281,10 @@ def main(argv=None):
     try:
         config = dataclasses.replace(settings.load(), agent_kind=args.agent, slack=args.slack, backfill_since=args.since,
                                      services=settings.service_patterns(args.service))
+        if args.command == "incidents" or args.command == "scan" and args.service:
+            warning = schedule.stale_warning(config, datetime.now(UTC))
+            if warning:
+                print(warning, file=sys.stderr)
         if args.command == "proposals":
             show_proposals(config, args.days)
         elif args.command == "services":

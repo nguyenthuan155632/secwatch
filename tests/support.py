@@ -81,6 +81,10 @@ class ScanTestCase(unittest.TestCase):
         self.body = ("## Time\n\nWindow.\n\n## Summary\n\nOne recurring finding.\n\n## Coverage\n\nAll areas.\n\n"
                      "## Findings\n\nNone new.\n\n## Watchlist\n\nDetails.\n")
 
+        # The schedule of the machine that runs the tests must not matter.
+        plist = patch("secwatch.schedule.plist_path", return_value=self.root / "com.secwatch.scan.plist")
+        plist.start()
+        self.addCleanup(plist.stop)
         agent = patch.object(gate, "run", side_effect=self.fake_agent)
         self.agent = agent.start()
         self.addCleanup(agent.stop)

@@ -2,17 +2,26 @@
 
 `stop` disables the job as well as unloading it, so it stays stopped across logins and reboots
 until `start` (or a reinstall) enables it again.
+
+An installed job can also be missing from launchd without anyone stopping it. `describe` shows that in
+`doctor`, and `stale_warning` and `scope_note` tell whoever reads a scoped scan that the full scan has gone quiet.
 """
 
 import os
 import plistlib
 import shutil
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
+from xml.parsers.expat import ExpatError
+
+from secwatch import store
+from secwatch.report import JST, REPORT_NAME, UTC, UTC_FORMAT
 
 LABEL = "com.secwatch.scan"
 DEFAULT_INTERVAL = 3600
 MIN_INTERVAL = 600
+STALE_INTERVALS = 3  # One missed or slow scan is normal. Three intervals without a report are not.
 
 
 def plist_path(home=None):
@@ -114,13 +123,20 @@ def start(home=None):
     return True
 
 
+def _job(path):
+    try:
+        return plistlib.loads(path.read_bytes())
+    except ExpatError as error:
+        raise ValueError(f"{path} is not a valid plist: {error}") from None
+
+
 def status(home=None):
     """Plist and launchd state of the job, read without changing anything."""
     path = plist_path(home)
     info = {"plist": path, "installed": path.exists(), "interval": None, "agent": None, "loaded": False, "enabled": True,
             "state": None, "pid": None, "last_exit": None}
     if path.exists():
-        job = plistlib.loads(path.read_bytes())
+        job = _job(path)
         arguments = job.get("ProgramArguments", [])
         info["interval"] = job.get("StartInterval")
         info["agent"] = arguments[arguments.index("--agent") + 1] if "--agent" in arguments[:-1] else "cursor"
@@ -139,6 +155,89 @@ def status(home=None):
                 if key in keys:
                     info[keys[key]] = value
     return info
+
+
+def last_full_scan(config):
+    """Window end of the latest full-scan report, or None. A scoped scan's own reports never count."""
+    names = [path.name for path in (config.state_dir / "reports").glob("*.md") if REPORT_NAME.fullmatch(path.name)]
+    if not names:
+        return None
+    stamp = max(names).removesuffix("+0900.md")
+    return datetime.strptime(stamp, "%Y-%m-%dT%H%M%S" if len(stamp) == 17 else "%Y-%m-%dT%H%M").replace(tzinfo=JST)
+
+
+def stale_after(config, home=None):
+    """Age at which the latest full report is stale. A window ends `settle_minutes` before its scan starts."""
+    try:
+        interval = _job(plist_path(home)).get("StartInterval") or DEFAULT_INTERVAL
+    except (OSError, ValueError):
+        interval = DEFAULT_INTERVAL
+    return timedelta(seconds=STALE_INTERVALS * interval + config.settle)
+
+
+def is_stale(config, now, home=None):
+    """True when a schedule is installed but no full scan has reported for too long.
+
+    Before the first report, the time counts from the installation. Without a plist nothing is
+    expected, so nothing is stale. Reads files only; launchd is not asked.
+    """
+    path = plist_path(home)
+    if not path.exists():
+        return False
+    since = last_full_scan(config) or datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    return now - since > stale_after(config, home)
+
+
+def _when(moment, now):
+    return f"{moment.astimezone(JST):%Y-%m-%d %H:%M} JST ({store.age(moment.astimezone(UTC).strftime(UTC_FORMAT), now)} ago)"
+
+
+def stale_warning(config, now, home=None):
+    """One line for the terminal when the full scan is stale, otherwise ""."""
+    if not is_stale(config, now, home):
+        return ""
+    last = last_full_scan(config)
+    return ("Warning: the scheduled full scan is stale. " + (
+        f"Its latest report ends {_when(last, now)}, and production as a whole has not been reviewed since."
+        if last else "It is installed but has never published a report.") + " Run `secwatch doctor`.")
+
+
+def scope_note(config, now, home=None):
+    """The line a scoped scan adds to its Slack message when the full scan is stale, otherwise ""."""
+    if not config.services or not is_stale(config, now, home):
+        return ""
+    last = last_full_scan(config)
+    return "\n\n" + (
+        f"_The last full scan ran to {_when(last, now)}. The rest of production has not been reviewed since._" if last else
+        "_The scheduled full scan has never published a report. The rest of production has not been reviewed._")
+
+
+def describe(config, now, home=None):
+    """Lines for `doctor`: the plist, what launchd says about the job, and the latest full report."""
+    try:
+        info = status(home)
+    except (OSError, ValueError) as error:
+        lines = [f"schedule: PROBLEM: state could not be read ({error})"]
+    else:
+        if info["installed"]:
+            lines = [f"schedule: {info['plist']}, every {info['interval']} s"]
+            if info["loaded"]:
+                lines.append("launchd: job loaded")
+            else:
+                reason = "" if info["enabled"] else " (stopped with `secwatch schedule stop`)"
+                lines.append(f"launchd: PROBLEM: the plist exists but the job is NOT LOADED{reason}, so no scheduled scan "
+                             "runs. Run `secwatch schedule start`")
+        elif info["loaded"]:
+            lines = [f"schedule: PROBLEM: launchd has the job loaded but {info['plist']} is missing. "
+                     "Run `secwatch schedule install`"]
+        else:
+            lines = ["schedule: not installed (optional: `secwatch schedule install`)"]
+    last = last_full_scan(config)
+    line = f"latest full report: {'ends ' + _when(last, now) if last else 'none yet'}"
+    if is_stale(config, now, home):
+        minutes = int(stale_after(config, home).total_seconds() // 60)
+        line += f". PROBLEM: STALE, the schedule should produce one within {minutes} min"
+    return [*lines, line]
 
 
 def remove(home=None):

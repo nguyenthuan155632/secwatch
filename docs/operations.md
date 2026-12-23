@@ -31,6 +31,18 @@ secwatch schedule remove                  # unload and delete the job
 
 `schedule install` writes `~/Library/LaunchAgents/com.secwatch.scan.plist`. The job runs the absolute path of the installed `secwatch` command (from `command -v secwatch`) with `scan`, and logs to `~/Library/Logs/secwatch.log`. The path is not resolved through symlinks, so `pipx upgrade` keeps it valid. The interval must be at least 600 s and longer than `agent_timeout_minutes`.
 
+### Is the full scan still running?
+
+The plist alone does not prove it: launchd can lose the job while the file stays. `secwatch doctor` asks launchd, and also shows the latest full-scan report. Reports of scoped scans do not count. It prints these lines first, even when a later check fails:
+
+| Line | Meaning | Action |
+| --- | --- | --- |
+| `launchd: PROBLEM: the plist exists but the job is NOT LOADED` | No scheduled scan runs. The line says so if `schedule stop` was the cause. | `secwatch schedule start` |
+| `latest full report: … PROBLEM: STALE` | The window of the latest full report ended more than three schedule intervals plus `settle_minutes` ago (3 h 5 min by default). Before the first report, the time counts from the installation. | If the job is loaded, read `~/Library/Logs/secwatch.log` for the failure. |
+| `schedule: not installed` | Neutral. Without a plist nothing is called stale. | None if you scan by hand or with another scheduler. |
+
+`secwatch scan --service …` and `secwatch incidents` print a one-line warning on stderr by the same staleness rule. A scoped scan's Slack message then also carries one line: when the last full scan ran, and that the rest of production has not been reviewed since. The line does not cause a post by itself in `changes` mode.
+
 To use cron or another scheduler instead, run `secwatch scan` at the same interval.
 
 Run only one scheduler. The run lock keeps overlapping ticks from both writing.

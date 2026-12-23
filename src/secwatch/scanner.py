@@ -18,7 +18,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
+from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, schedule, store
 from secwatch.config import HEARTBEAT
 from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
                              slack_summary, split_private, thread_summary, validate, without_ips)
@@ -324,6 +324,7 @@ def finish(config, found, target, start, end, gap=None, title=""):
     if gap:
         message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
                     f"{config.max_window // 3600} h old (`max_window_hours`). `secwatch scan --backfill` reviews it.")
+    message += schedule.scope_note(config, end)
     reply = thread_summary(found.body)
     if not config.slack:
         print("Slack not posted (--no-slack). Read the result with `secwatch show` or `secwatch dashboard --open`.")

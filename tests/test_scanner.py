@@ -7,7 +7,7 @@ import json
 import unittest
 from urllib.parse import parse_qs
 
-from secwatch import gate, scanner
+from secwatch import gate, scanner, schedule
 from tests.support import ScanTestCase, claude_stream, datadog_call, tool_call
 
 
@@ -62,6 +62,30 @@ class ScopeTest(ScanTestCase):
                     self.investigate_at("12:30")
                 self.assertEqual(self.published(), [])
         self.assertIn("Services: `image-worker`", self.slack_text())
+
+    def test_slack_says_when_the_full_scan_is_stale(self):
+        note = "The rest of production has not been reviewed"
+        self.full.reports.mkdir(parents=True, exist_ok=True)
+        (self.full.reports / "2026-11-20T210000+0900.md").write_text("report")
+        self.investigate_at("12:30")
+        self.assertNotIn(note, self.slack_text())  # No plist: nobody expects a full scan.
+        schedule.plist_path().write_bytes(schedule.render("/bin/secwatch", 3600, self.root))
+        self.investigate_at("12:40")
+        self.assertTrue(self.slack_text().endswith(
+            f"\n\n_The last full scan ran to 2026-11-20 21:00 JST (8d ago). {note} since._"))
+        (self.full.reports / "2026-11-28T213000+0900.md").write_text("report")
+        self.investigate_at("12:50")
+        self.assertNotIn(note, self.slack_text())
+
+    def test_full_scan_message_never_carries_the_scoped_line(self):
+        self.config, self.body = self.full, self.body.removeprefix(self.SCOPE)
+        self.reports = self.config.reports
+        schedule.plist_path().write_bytes(schedule.render("/bin/secwatch", 3600, self.root))
+        (self.reports / "2026-11-20T210000+0900.md").write_text(
+            "---\nwindow_start_utc: 2026-11-20T11:00:00Z\nwindow_end_utc: 2026-11-20T12:00:00Z\n"
+            "reviewed_through_utc: 2026-11-20T12:00:00Z\nscan_status: complete\n---\n\nbody")
+        self.investigate_at("12:30")
+        self.assertNotIn("rest of production", self.slack_text())
 
     def test_different_pattern_sets_do_not_share_a_checkpoint(self):
         other = dataclasses.replace(self.full, services=("storefront*",))
