@@ -455,6 +455,18 @@ def gaps(config, since):
     return found
 
 
+def reached(config):
+    """The end of the latest time a report reviewed or the operator dismissed, or None before the first report.
+
+    `gaps` lists only time between two reports, so the time after this moment is in no gap yet.
+    """
+    with closing(connect(config)) as database:
+        latest = database.execute(
+            "SELECT max(at) FROM (SELECT reviewed_through AS at FROM runs WHERE scope=:scope AND reviewed_through>window_start "
+            "UNION ALL SELECT end FROM dismissed WHERE scope=:scope)", {"scope": config.scope}).fetchone()[0]
+    return parse_utc(latest) if latest else None
+
+
 EPOCH = parse_utc("2000-01-01T00:00:00Z")
 
 

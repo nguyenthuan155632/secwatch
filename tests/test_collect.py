@@ -234,6 +234,14 @@ class BackfillTest(ScanTestCase):
         self.investigate_at("20:30")
         self.assertEqual(self.windows[-1][:2], ("2026-11-28T20:00:00Z", "2026-11-28T20:30:00Z"))
 
+    def test_gaps_names_the_time_since_the_latest_report_once_the_scanner_has_gone_quiet(self):
+        self.investigate_at("12:30")
+        self.investigate_at("17:00")
+        output = self.run_cli("gaps")  # The clock stands at 20:05, three hours after the latest report.
+        self.assertIn("Nothing has been reviewed since 2026-11-29 02:00 JST (3h ago).", output)
+        self.investigate_at("20:00")
+        self.assertNotIn("Nothing has been reviewed since", self.run_cli("gaps"))
+
     def test_since_limits_the_backfill_and_old_gaps_can_be_dismissed_and_restored(self):
         self.investigate_at("06:00")
         self.investigate_at("12:30")  # 06:00 to 10:30 is skipped.
@@ -252,7 +260,7 @@ class BackfillTest(ScanTestCase):
         self.assertIn("2026-11-28 23:00:00 - 2026-11-29 01:00:00 JST  (120 min)\n\n1 gap(s). 2 dismissed interval(s) are not listed.", output)
         self.run_cli("scan", "--backfill")
         self.assertEqual(self.windows[-1][:2], ("2026-11-28T14:00:00Z", "2026-11-28T16:00:00Z"))
-        self.assertIn("No unreviewed gap in the last 14 days. 2 dismissed interval(s) are not listed.", self.run_cli("gaps"))
+        self.assertIn("No unreviewed gap between reports in the last 14 days. 2 dismissed interval(s) are not listed.", self.run_cli("gaps"))
         self.assertIn("No unreviewed gap", self.run_cli("scan", "--backfill"))
         output = self.run_cli("gaps", "--restore")
         self.assertIn("2 dismissed interval(s) restored.", output)

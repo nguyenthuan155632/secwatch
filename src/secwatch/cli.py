@@ -20,10 +20,11 @@ from pathlib import Path
 
 from secwatch import config as settings
 from secwatch import gate, notify, proposals, scanner, schedule, serve, services, store
-from secwatch.report import JST, UTC, jst_range
+from secwatch.report import JST, UTC, UTC_FORMAT, jst_range
 
 
 SCHEDULE_ACTIONS = ("install", "start", "stop", "status", "remove")
+UNREVIEWED_TAIL = timedelta(hours=2)  # `gaps` names the time since the latest report once it is longer than this.
 
 
 def doctor(config):
@@ -122,14 +123,20 @@ def show_gaps(config, days, dismiss=False, before=None, restore=False):
         print(f"{len(accepted)} interval(s) dismissed. They were not reviewed; `secwatch gaps --restore` lists them again.\n")
     gaps, hidden = store.gaps(config, now - timedelta(days=days)), len(store.dismissed(config))
     note = f" {hidden} dismissed interval(s) are not listed." if hidden else ""
+    last = store.reached(config)
+    # A gap lies between two reports. The time after the latest one is in none, so a stopped scanner would show as no gap.
+    tail = (f"\nNothing has been reviewed since {last.astimezone(JST):%Y-%m-%d %H:%M} JST "
+            f"({store.age(last.strftime(UTC_FORMAT), now)} ago). The next scan reviews the last "
+            f"{config.max_window // 3600} h of that time; the rest then becomes a gap."
+            if last and now - last > UNREVIEWED_TAIL else "")
     if not gaps:
-        print(f"No unreviewed gap in the last {days} days.{note}")
+        print(f"No unreviewed gap between reports in the last {days} days.{note}{tail}")
         return
     for start, end in gaps:
         print(f"{jst_range(start, end)}  ({int((end - start).total_seconds() // 60)} min)")
     print(f"\n{len(gaps)} gap(s).{note} `secwatch scan --backfill` reviews the most recent one of the last "
           f"{scanner.BACKFILL_DAYS} days first, up to `max_window_hours` at a time; `--since DATE` sets how far back.\n"
-          "`secwatch gaps --dismiss --before DATE` accepts older ones as not reviewed.")
+          "`secwatch gaps --dismiss --before DATE` accepts older ones as not reviewed." + tail)
 
 
 def show_leads(config, days):
