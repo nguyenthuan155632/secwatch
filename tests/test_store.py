@@ -1,4 +1,4 @@
-"""Incident store: identity across reports, lifecycle, private identifiers, verdicts and Slack by change."""
+"""Incident store: identity across reports, lifecycle, indicators, verdicts and Slack by change."""
 
 import dataclasses
 import io
@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from secwatch import cli, gate, scanner, store
-from secwatch.report import parse_utc, redact, split_private
+from secwatch.report import parse_utc, redact, split_indicators
 from tests.support import ScanTestCase
 
 FINDING = "## Findings\n\n### {} — {}\n\nEvidence.\n\n## Watchlist\n\nDetails.\n"
@@ -91,6 +91,8 @@ class SightingsTest(StoreTestCase):
 
 
 class PrivateIdentifiersTest(StoreTestCase):
+    """The section under its earlier name, which drafts and stored reports may still use."""
+
     SECTION = ("\n## Private identifiers\n\n- storefront-coupon-guessing | storefront-user-id | 48213\n"
                "- `storefront-coupon-guessing` | core-account-id | `a1b2-c3`\n- free text user_id: 99999 and x@example.com\n"
                "- storefront-coupon-guessing | Bad System | 1\n")
@@ -110,12 +112,76 @@ class PrivateIdentifiersTest(StoreTestCase):
         self.assertNotIn("48213", (self.config.workspace / "previous-report.md").read_text())
 
     def test_split_and_redact(self):
-        public, found = split_private("## Findings\n\nText.\n" + self.SECTION + "## Method state\n\nnone\n")
+        public, found, dropped = split_indicators("## Findings\n\nText.\n" + self.SECTION + "## Method state\n\nnone\n")
         self.assertEqual(public, "## Findings\n\nText.\n\n## Method state\n\nnone\n")
-        self.assertEqual(len(found), 2)
+        self.assertEqual((len(found), dropped), (2, 2))
         self.assertEqual(redact("mail a@example.com, b@example.com"), ("mail [removed], [removed]", ["2 × email address"]))
         self.assertEqual(redact("clean text"), ("clean text", []))
         self.assertEqual(redact("token xoxb-test-token-000000", ("xoxb-test-token-000000",))[1], [])
+
+
+class IndicatorsTest(StoreTestCase):
+    AGENT = "ExampleClient/1.0 (X11; Linux) a|b <i>"
+    SECTION = ("\n## Indicators\n\n- api-mapping | ip | 192.0.2.20\n- api-mapping | ip | `192.0.2.10`\n"
+               "- api-mapping | ip | 2001:DB8:0::1\n- api-mapping | cidr | 198.51.100.7/24\n"
+               f"- api-mapping | user-agent | {AGENT}\n- api-mapping | domain | X1.Callback.Example.\n"
+               "- api-mapping | storefront-user-id | 48213\n")
+
+    def show(self, *argv):
+        with patch("secwatch.cli.settings.load", return_value=self.config), redirect_stdout(io.StringIO()) as output:
+            cli.main(list(argv))
+        return output.getvalue()
+
+    def test_each_kind_is_checked_and_kept_in_one_form(self):
+        _, found, dropped = split_indicators(self.SECTION + "- api-mapping | ip | 192.0.2.20\n")
+        self.assertEqual([entry[1:] for entry in found], [
+            ("ip", "192.0.2.20"), ("ip", "192.0.2.10"), ("ip", "2001:db8::1"), ("cidr", "198.51.100.0/24"),
+            ("user-agent", self.AGENT), ("domain", "x1.callback.example"), ("storefront-user-id", "48213")])
+        self.assertEqual(dropped, 0)
+        bad = ("ip | 192.0.2.999", "ip | 192.0.2.0/24", "cidr | storefront", "domain | not a host", "domain | http://a.example/x",
+               "user-agent | esc\x1b[31m", "user-agent | " + "x" * 1001, "core-account-id | a@example.com",
+               "core-account-id | ghp_abcdefghijklmnop1234", "core-account-id | has space")
+        self.assertEqual(split_indicators("## Indicators\n" + "".join(f"- api-mapping | {line}\n" for line in bad)), ("\n", [], len(bad)))
+        found = split_indicators("## Indicators\n- api-mapping | user-agent | bot (ops@example.com) password=Sup3rSecretValue!\n")[1]
+        self.assertEqual(found, [("api-mapping", "user-agent", "bot ([removed]) [removed]")])
+        many = "## Indicators\n" + "".join(f"- api-mapping | ip | 192.0.2.{number}\n" for number in range(60))
+        self.assertEqual([len(split_indicators(many)[1]), split_indicators(many)[2]], [50, 10])
+
+    def test_default_level_keeps_them_in_the_store_only_and_shows_them_locally(self):
+        self.scan("12:30", ("api-mapping", "new, low, verified"), extra=self.SECTION)
+        report = (self.reports / self.published()[0]).read_text()
+        for value in ("## Indicators", "192.0.2.20", "2001:db8::1", "198.51.100", "ExampleClient", "callback.example", "48213"):
+            self.assertNotIn(value, report + self.slack_text())
+        self.assertRegex(self.show("resolve", "api-mapping"), r"(?s)Indicators\n.*cidr +198\.51\.100\.0/24.* ip +192\.0\.2\.20 ")
+        self.assertIn("    ip 192.0.2.20, 192.0.2.10, 2001:db8::1 · cidr 198.51.100.0/24 · ", self.show("incidents"))
+        self.assertRegex(self.show("show"), r"(?s)Indicators \(from the local store\)\n  api-mapping\n.*    ip +192\.0\.2\.20\n")
+        page = (self.config.scope_dir / "dashboard.html").read_text()
+        self.assertIn("<div>ip <code>192.0.2.20</code></div>", page)
+        self.assertIn("a|b &lt;i&gt;</code>", page)
+        self.assertNotIn("<i>", page)
+
+    def test_report_level_publishes_the_accepted_lines_and_a_new_store_reads_them_back(self):
+        self.config = dataclasses.replace(self.config, indicators="report")
+        self.scan("12:30", ("api-mapping", "new, low, verified"), extra=self.SECTION + "- free text x@example.com\n")
+        report = (self.reports / self.published()[0]).read_text()
+        self.assertTrue(report.endswith("- api-mapping | storefront-user-id | 48213\n"))
+        self.assertIn("\n## Indicators\n\n- api-mapping | ip | 192.0.2.20\n", report)
+        self.assertNotIn("free text", report)
+        self.assertNotIn("192.0.2", self.slack_text())
+        known = store.indicators(self.config)
+        store.path(self.config).unlink()
+        store.sync(self.config)
+        self.assertEqual(store.indicators(self.config), known)
+        self.assertEqual(len(known["api-mapping"]), 7)
+
+    def test_database_of_an_earlier_release_keeps_its_rows(self):
+        store.path(self.config).parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store.path(self.config)) as database:
+            database.execute("CREATE TABLE subjects (scope TEXT NOT NULL, reference TEXT NOT NULL, system TEXT NOT NULL, value TEXT "
+                             "NOT NULL, first_report TEXT NOT NULL, last_report TEXT NOT NULL, PRIMARY KEY (scope, reference, system, value))")
+            database.execute("INSERT INTO subjects VALUES ('', 'api-mapping', 'storefront-user-id', '48213', 'a.md', 'a.md')")
+        self.scan("12:30", ("api-mapping", "new, low, verified"), extra=self.SECTION)
+        self.assertEqual(len(store.indicators(self.config)["api-mapping"]), 7)
 
 
 class SlackByChangeTest(StoreTestCase):

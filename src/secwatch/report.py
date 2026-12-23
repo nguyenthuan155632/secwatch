@@ -35,10 +35,15 @@ THREAD_LIMIT = 3900  # Slack's recommended maximum for message text is 4,000 cha
 PREVIEW_LIMIT = 1500  # Per section of the main message, which also carries the title, window and path.
 IP_PLACEHOLDER = "[IP in report]"
 REDACTED = "[removed]"
-# The one section that may hold raw identifiers. The runner takes it out before anything is published.
-PRIVATE_SECTION = re.compile(r"^## Private identifiers[ \t]*\n.*?(?=^## |\Z)", re.M | re.S)
-PRIVATE_LINE = re.compile(r"^- `?([A-Za-z0-9][A-Za-z0-9 -]{2,79}?)`? \| ([a-z][a-z0-9_-]{1,39}) \| `?([A-Za-z0-9][A-Za-z0-9._:-]{0,127})`?[ \t]*$",
-                          re.M)
+# The one section that may hold raw identifiers and addresses. The runner takes it out of every draft and
+# decides where its lines go. `Private identifiers` is its earlier name.
+INDICATOR_SECTION = re.compile(r"^## (?:Indicators|Private identifiers)[ \t]*\n.*?(?=^## |\Z)", re.M | re.S)
+INDICATOR_LINE = re.compile(r"- `?([A-Za-z0-9][A-Za-z0-9 -]{2,79}?)`? \| ([a-z][a-z0-9_-]{1,39}) \| (.+)")
+ACCOUNT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")  # Every kind other than the four network kinds.
+DOMAIN_VALUE = re.compile(r"(?=.{4,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}")
+NETWORK_KINDS = ("ip", "cidr", "user-agent", "domain")
+AGENT_LIMIT = 1000  # Characters. A longer agent string is dropped, because a cut one would match nothing.
+MAX_INDICATORS = 50  # Per finding and kind.
 
 
 def parse_utc(value):
@@ -68,14 +73,55 @@ def privacy_issue(text, secrets=()):
     return None
 
 
-def split_private(report):
-    """Take the `## Private identifiers` section out of a draft. Return (public report, identifiers).
+def indicator(kind, value):
+    """The value in its one stored form, or None when it does not have the shape its kind requires.
 
-    Identifiers are (reference, id system, value). Only lines in the strict form are kept, and the
-    whole section is removed whatever it holds, so nothing in it reaches the report or Slack.
+    An agent string comes from the client, so it may hold anything printable. An email or a credential
+    in it is replaced like anywhere else. Any other kind that holds one is dropped.
     """
-    found = [line for section in PRIVATE_SECTION.findall(report) for line in PRIVATE_LINE.findall(section)]
-    return PRIVATE_SECTION.sub("", report).rstrip("\n") + "\n", found
+    value = value.strip()
+    if len(value) > 2 and value[0] == value[-1] == "`":
+        value = value[1:-1].strip()
+    if kind == "user-agent":
+        return redact(value)[0] if value.isprintable() and 0 < len(value) <= AGENT_LIMIT else None
+    try:
+        if kind == "ip":
+            return str(ipaddress.ip_address(value))
+        if kind == "cidr":
+            return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        return None
+    if kind == "domain":
+        value = value.lower().rstrip(".")
+        return value if DOMAIN_VALUE.fullmatch(value) else None
+    return value if ACCOUNT_VALUE.fullmatch(value) and not privacy_issue(value) else None
+
+
+def split_indicators(report):
+    """Take the `## Indicators` section out of a draft. Return (public report, indicators, dropped lines).
+
+    Indicators are (reference, kind, value) in the order of the draft, without duplicates. Only lines in
+    the strict form are kept, and the whole section is removed whatever it holds.
+    """
+    found, dropped, counts = {}, 0, {}
+    for section in INDICATOR_SECTION.findall(report):
+        for line in section.split("\n")[1:]:
+            match = INDICATOR_LINE.fullmatch(line.strip())
+            value = indicator(match[2], match[3]) if match else None
+            entry = (match[1], match[2], value) if value else None
+            if entry in found:
+                continue
+            if entry is None or counts.get(entry[:2], 0) >= MAX_INDICATORS:
+                dropped += line.strip().startswith("- ")
+                continue
+            counts[entry[:2]] = counts.get(entry[:2], 0) + 1
+            found[entry] = True
+    return INDICATOR_SECTION.sub("", report).rstrip("\n") + "\n", list(found), dropped
+
+
+def indicators_section(found):
+    """The section rebuilt from its accepted lines, for a published report. Nothing else from the draft is in it."""
+    return "\n## Indicators\n\n" + "".join(f"- {reference} | {kind} | {value}\n" for reference, kind, value in found)
 
 
 def redact(report, secrets=()):

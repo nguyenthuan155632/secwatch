@@ -139,6 +139,7 @@ margin:12px 0 0;padding:16px;border-radius:10px;background:#0C1117;border:1px so
 .sug{font-size:12.5px;color:#F2B24C;border-bottom:1px dotted #F2B24C;cursor:help}
 tr.why td{padding:0 12px 12px 44px;font-size:12.5px;color:#8D9AAB;white-space:normal;border-bottom:1px solid #18202A}
 .t tr:has(+tr.why) td{border-bottom:none}
+tr.why summary{cursor:pointer;overflow-wrap:anywhere}tr.why code{overflow-wrap:anywhere}
 .act{display:flex;gap:6px;margin:0}.sidecards>.card{flex:1 1 340px}
 .act button{height:26px;padding:0 10px;border-radius:7px;border:1px solid #26313D;background:#141B23;color:#C4CED9;
 font:600 12px Inter,system-ui,sans-serif;cursor:pointer}
@@ -247,8 +248,8 @@ def _verdict(reference, verdict, suggested, actions):
             f'<input type="hidden" name="reference" value="{escape(reference)}">{accept}{buttons}</form></td>')
 
 
-def _incident_rows(incidents, now, suggested, actions, looked=None):
-    most, looked = max((row[6] for row in incidents), default=1), looked or {}
+def _incident_rows(incidents, now, suggested, actions, looked=None, known=None):
+    most, looked, known = max((row[6] for row in incidents), default=1), looked or {}, known or {}
     return [
         f'<tr><td><div class="refcell"><span class="dot {escape(severity)}"></span><code>{escape(reference)}</code></div></td>'
         f'<td><span class="chip {escape(severity)}">{escape(severity.capitalize())}</span></td>'
@@ -262,6 +263,9 @@ def _incident_rows(incidents, now, suggested, actions, looked=None):
         + (f'<tr class="why"><td colspan="{8 if actions else 7}"><a href="#inv-{escape(reference)}">Investigated '
            f'{escape(store.age(looked[reference][0], now))} ago</a> · suggests {escape(looked[reference][1])} · '
            f'{escape(looked[reference][2])}</td></tr>' if reference in looked else "")
+        + (f'<tr class="why"><td colspan="{8 if actions else 7}"><details><summary>{escape(store.brief(known[reference]))}</summary>'
+           + "".join(f"<div>{escape(kind)} <code>{escape(value)}</code></div>" for kind, value in known[reference])
+           + "</details></td></tr>" if reference in known else "")
         for reference, severity, verified, state, first, evidence, count, verdict in incidents]
 
 
@@ -313,6 +317,7 @@ def render(config, now, days=7, actions=""):
     store.sync(config)
     incidents = store.incidents(config)
     suggested = store.suggestions(config)
+    known = store.indicators(config)
     notes = store.investigations(config)
     looked = {reference: (at, severity, conclusion) for reference, at, severity, _, conclusion, _ in notes}
     note_entries = [
@@ -422,10 +427,10 @@ def render(config, now, days=7, actions=""):
         f'<p class="sub" style="margin:4px 0 0;font-size:13px">{len(grave)} medium or high · {len(minor)} low-priority</p></div>'
         f'<div class="tabs"><label for="tab-main">Med / High · {len(grave)}</label><label for="tab-low">Low · {len(minor)}</label></div></div>'
         + banner +
-        f'<div class="pane main">{_table(columns, _incident_rows(grave, now, suggested, actions, looked)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
-        f'<div class="pane low">{_table(columns, _incident_rows(minor, now, suggested, actions, looked)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
+        f'<div class="pane main">{_table(columns, _incident_rows(grave, now, suggested, actions, looked, known)) if grave else "<p class=empty>No open medium or high incident.</p>"}</div>'
+        f'<div class="pane low">{_table(columns, _incident_rows(minor, now, suggested, actions, looked, known)) if minor else "<p class=empty>No open low-priority incident.</p>"}</div>'
         '<p class="foot">Triage with <code>secwatch triage REFERENCE attack|benign|unsure</code> · '
-        'history and identifiers with <code>secwatch resolve REFERENCE</code></p></div>')
+        'history and indicators with <code>secwatch resolve REFERENCE</code></p></div>')
 
     # Third row: what changed, how often it scanned, where the low-priority items sit, what is left to review.
     feed = "".join(

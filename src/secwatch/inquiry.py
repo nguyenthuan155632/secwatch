@@ -68,7 +68,7 @@ def case(config, known):
         f"# Incident `{reference}`", "",
         f"severity {severity} (peak {peak}), {'verified' if verified else 'unverified'}, {state}, first seen {first}, "
         f"last evidence {evidence}, in {count} report(s)", "",
-        "## Identifiers the scans recorded", "",
+        "## Indicators the scans recorded", "",
         *([f"- {system}: {value}" for system, value, _, _ in known["subjects"]] or ["None recorded."]), "",
         "## Operator verdicts", "",
         *([f"- {at}: {verdict}" + (f" ({note})" if note else "") for at, verdict, note in known["labels"]] or ["None."]), "",

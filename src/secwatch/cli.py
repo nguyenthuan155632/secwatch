@@ -60,6 +60,7 @@ def show_proposals(config, days):
 def show_incidents(config, everything):
     store.sync(config)
     rows, now = store.incidents(config, everything), datetime.now(UTC)
+    known = store.indicators(config)
     if not rows:
         print("No incidents." if everything else "No open incidents (`--all` lists closed and expired ones).")
         return
@@ -67,6 +68,8 @@ def show_incidents(config, everything):
     for reference, severity, verified, state, first, evidence, count, verdict in rows:
         print(f"{reference:<44} {severity:<6} {'verified' if verified else 'unverified':<10} {state:<8} "
               f"{store.age(first, now):>5} {store.age(evidence, now):>8} {count:>4}  {verdict or '-'}")
+        if reference in known:
+            print(f"    {store.brief(known[reference])}")
     print(f"\n{len(rows)} incident(s). FIRST and EVIDENCE are ages. Details: `secwatch resolve REFERENCE`.")
 
 
@@ -83,10 +86,9 @@ def resolve(config, reference):
     severity, peak, verified, state, first, last, evidence, count = found["incident"]
     print(f"{found['reference']}: {severity} (peak {peak}), {'verified' if verified else 'unverified'}, {state}")
     print(f"first seen {first}, last seen {last}, last evidence {evidence}, in {count} report(s)")
-    print("\nIdentifiers" + ("" if found["subjects"] else ": none recorded. The agent records them from the scan "
-                             "after this release; an edge-only finding may have none."))
-    for system, value, first_report, last_report in found["subjects"]:
-        print(f"  {system:<24} {value}  ({first_report.removesuffix('.md')} to {last_report.removesuffix('.md')})")
+    print("\nIndicators" + ("" if found["subjects"] else ": none recorded. Reports from before this was recorded have none."))
+    for kind, value, first_report, last_report in found["subjects"]:
+        print(f"  {kind:<24} {value}  ({first_report.removesuffix('.md')} to {last_report.removesuffix('.md')})")
     print("\nHistory")
     for at, change, detail, report in found["changes"]:
         print(f"  {at}  {change}" + (f" ({detail})" if detail else "") + f"  {report}")

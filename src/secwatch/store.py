@@ -3,8 +3,8 @@
 The published reports stay the source of truth, and the header of the latest one is still the only
 coverage checkpoint. The store is built from them: every finding heading becomes a sighting of an
 incident, keyed by its reference, so an incident keeps one identity and one history across scans.
-Two things live only here, because a report must not hold them: the raw identifiers behind a
-finding, for the operator to act on, and the operator's own verdicts.
+Two things live only here: the operator's own verdicts, and, unless `indicators` says otherwise, the
+raw values behind a finding (addresses, agent strings, callback domains, account IDs) to act on.
 
 A store failure never fails a scan. The runner then reports as if no store existed.
 """
@@ -15,7 +15,7 @@ import sqlite3
 from contextlib import closing
 from datetime import timedelta
 
-from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header
+from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header, split_indicators
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -121,6 +121,7 @@ def _ingest(database, scope, name, text):
     at = end.strftime(UTC_FORMAT)
     database.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)",
                      (scope, name, start.strftime(UTC_FORMAT), at, through.strftime(UTC_FORMAT), status))
+    _keep(database, scope, name, split_indicators(text)[1])  # A report holds them only when the operator chose so.
     changes = []
     for reference, phase, severity, verified, note in sightings(text.split("\n---\n", 1)[1]):
         database.execute("INSERT INTO sightings VALUES (?,?,?,?,?,?,?)",
@@ -212,15 +213,39 @@ def _verdict(database, scope, reference):
     return row[0] if row else ""
 
 
+def _keep(database, scope, report, subjects):
+    # Report names sort by time, so a backfilled or rebuilt report widens the range in either direction.
+    database.executemany("INSERT INTO subjects VALUES (?,?,?,?,?,?) ON CONFLICT (scope, reference, system, value) DO UPDATE "
+                         "SET first_report=min(first_report, excluded.first_report), "
+                         "last_report=max(last_report, excluded.last_report)",
+                         [(scope, slug(reference), kind, value, report, report) for reference, kind, value in subjects])
+
+
 def keep_subjects(config, report, subjects):
-    """Save the raw identifiers the runner took out of a draft. Return how many are new."""
+    """Save the indicators the runner took out of a draft."""
     with closing(connect(config)) as database, database:
-        before = database.total_changes
-        for reference, system, value in subjects:
-            database.execute("INSERT INTO subjects VALUES (?,?,?,?,?,?) ON CONFLICT (scope, reference, system, value) "
-                             "DO UPDATE SET last_report=?",
-                             (config.scope, slug(reference), system, value, report, report, report))
-        return database.total_changes - before
+        _keep(database, config.scope, report, subjects)
+
+
+def indicators(config, references=None):
+    """{reference: [(kind, value)]} of every incident that has any, or of `references`. The latest come first,
+    in the order the report gave them."""
+    found = {}
+    with closing(connect(config)) as database:
+        for reference, kind, value in database.execute("SELECT reference, system, value FROM subjects WHERE scope=? "
+                                                       "ORDER BY system, last_report DESC, rowid", (config.scope,)):
+            if references is None or reference in references:
+                found.setdefault(reference, []).append((kind, value))
+    return found
+
+
+def brief(values, shown=3, width=120):
+    """Indicators on one line: the first few of each kind, then how many more there are."""
+    kinds = {}
+    for kind, value in values:
+        kinds.setdefault(kind, []).append(value if len(value) <= width else value[:width] + "…")
+    return " · ".join(f"{kind} {', '.join(found[:shown])}" + (f" +{len(found) - shown} more" if len(found) > shown else "")
+                      for kind, found in sorted(kinds.items(), key=lambda item: item[0] != "ip"))
 
 
 def incidents(config, everything=False):
@@ -356,7 +381,7 @@ def resolve(config, text):
                                          "last_evidence, sightings FROM incidents WHERE scope=? AND reference=?",
                                          key).fetchone(),
             "subjects": database.execute("SELECT system, value, first_report, last_report FROM subjects WHERE "
-                                         "scope=? AND reference=? ORDER BY system, value", key).fetchall(),
+                                         "scope=? AND reference=? ORDER BY system, last_report DESC, rowid", key).fetchall(),
             "changes": database.execute("SELECT at, change, detail, report FROM changes WHERE scope=? AND "
                                         "reference=? ORDER BY id", key).fetchall(),
             "labels": database.execute("SELECT at, verdict, note FROM labels WHERE scope=? AND reference=? "

@@ -20,10 +20,10 @@ launchd (every hour)
                            (or, with --agent claude: claude -p --restricted --strict-mcp-config …)
                              └─ Datadog MCP read tools ──► Datadog (egress 1)
        6. gate.audit       replay every tool call from the stream
-       7. report.split_private, redact   take the identifiers section out; replace stray private values
+       7. report.split_indicators, redact   take the indicators section out; replace stray private values
           report.validate  header, window, required sections, privacy
        8. publish          link() into reports/, never overwriting
-          store            identifiers and the report's findings into secwatch.db (never fails the scan)
+          store            indicators and the report's findings into secwatch.db (never fails the scan)
        9. notify.post      Slack chat.postMessage ──► Slack (egress 2, runner only)
                            then the report's Plain summary as a reply in that message's thread
 ```
@@ -81,7 +81,7 @@ Any single layer blocks shell, other MCP servers and file escapes. All three mus
   - `scan_status` agrees with the reviewed interval;
   - the `Summary`, `Coverage` and `Findings` sections exist, plus `Coverage issue` when the scan is not complete;
   - the report contains no credentials, emails, raw IDs or the Slack token.
-- Before validation the runner removes the `## Private identifiers` section, then replaces any remaining email, credential or raw ID with `[removed]` and reports the count in Slack. One stray value no longer costs the window. A draft that holds the Slack token is still refused, because that value cannot come from telemetry.
+- Before validation the runner removes the `## Indicators` section (`## Private identifiers` in older drafts), then replaces any remaining email, credential or raw ID with `[removed]` and reports the count in Slack. One stray value no longer costs the window. A draft that holds the Slack token is still refused, because that value cannot come from telemetry.
 - Attack-source IPs may appear in the detailed report, but are replaced in the Slack preview.
 - Slack never says which agent CLI or model runs the scan. `notify.post` is the only sender, and it rewrites every message: the agent's name, its vendor, a configured model name and a command with `--agent` become neutral words. A failure notice carries the runner's own reason and never the agent's closing words. The full text stays in the scan log.
 
@@ -89,9 +89,9 @@ Any single layer blocks shell, other MCP servers and file escapes. All three mus
 
 `~/.local/state/secwatch/secwatch.db` is one SQLite file, mode `0600`, used only by the runner.
 
-- **Built from the reports.** After each publication the runner ingests every report the store has not seen. Each finding heading is one sighting of an incident, keyed by scope and reference. Only fields that pass a strict pattern are stored. Deleting the file loses nothing but identifiers and verdicts; the next command rebuilds the rest.
+- **Built from the reports.** After each publication the runner ingests every report the store has not seen. Each finding heading is one sighting of an incident, keyed by scope and reference. Only fields that pass a strict pattern are stored. Deleting the file loses nothing but verdicts and, unless reports keep them, indicators; the next command rebuilds the rest.
 - **Lifecycle.** An incident is `open`, `closed` (a report closed it, or the operator called it benign) or `expired` (no new evidence for 7 days). New evidence reopens it. Each transition is a row in `changes`.
-- **Identifiers.** The agent may write raw user and account IDs only in `## Private identifiers`, one strict line each. The runner moves them to the store before publication. They never reach a report, Slack or the next run's `previous-report.md`.
+- **Indicators.** The agent writes raw values only in `## Indicators`, one line each: `- <reference> | <kind> | <value>`. The kinds `ip`, `cidr`, `user-agent` and `domain` are fixed, and any other kind names the system an account ID belongs to. The runner takes the section out, checks each value against its kind, drops and counts lines that do not fit, and stores the rest in the `subjects` table. An email or credential inside an agent string is replaced; any other value that holds one is dropped. With `indicators` set to `report` or `slack` the runner writes the accepted lines back as the last section of the published file, and a rebuilt store reads them from there. Agent strings and domains are attacker-controlled text: they are printable by check, escaped on the dashboard, and evidence to the agent.
 - **Verdicts.** `secwatch triage` writes a verdict. The next scans stage the recent ones as `operator-verdicts.md`, a run input the agent cannot rewrite. The note is the operator's own text, cut to one line.
 - **Slack.** Changes to verified medium or high incidents are listed in the message. `slack_mode: changes` posts only on such a change, on anything else that needs attention, or after 24 hours of silence.
 - **Failure.** A store error is logged and the scan goes on. Without the store the runner posts every scan as before.

@@ -20,8 +20,8 @@ from pathlib import Path
 
 from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
 from secwatch.config import HEARTBEAT
-from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
-                             slack_summary, split_private, thread_summary, validate, without_ips)
+from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, indicators_section, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
+                             slack_summary, split_indicators, thread_summary, validate, without_ips)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
@@ -155,8 +155,12 @@ def examine(config, start, end, previous, experiment=False, gap=None, collecting
     if not gate.draft_exists(config.workspace):
         raise gate.GateError(f"The agent ended without writing {gate.DRAFT}, after {calls} tool calls and {reads} Datadog reads. "
                              f"Its closing message: {gate.closing(stream)}")
-    draft, subjects = split_private(gate.read_draft(config.workspace))
+    draft, subjects, dropped = split_indicators(gate.read_draft(config.workspace))
+    if dropped:
+        print(f"Indicators: {dropped} line(s) not in the expected form were dropped", file=sys.stderr)
     draft, removed = redact(draft, runner_secrets(config))
+    if subjects and config.indicators != "store":
+        draft += indicators_section(subjects)
     body, through, status = validate(draft, start, end, runner_secrets(config), config.services)
     if through > start and not reads:
         raise ValueError("The report claims reviewed coverage, but no Datadog read succeeded")
@@ -559,6 +563,11 @@ def show(config, name=None):
     reply = thread_summary(body)
     if reply:
         print("\n" + reply)
+    found = store.indicators(config, {row[0] for row in store.sightings(body)})
+    if found:
+        print("\nIndicators (from the local store)")
+        for reference, values in found.items():
+            print("\n".join([f"  {reference}", *(f"    {kind:<22} {value}" for kind, value in values)]))
 
 
 def run(config, backfilling=False, suggesting=False, investigating=None, cloud=True, hours=None):
