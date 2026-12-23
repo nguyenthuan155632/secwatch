@@ -21,7 +21,7 @@ from pathlib import Path
 from secwatch import collect, dashboard, detect, evals, gate, notify, proposals, store
 from secwatch.config import HEARTBEAT
 from secwatch.report import (JST, REPORT_NAME, UTC, UTC_FORMAT, indicators_section, jst_range, parse_utc, read_header, redact, scope_line, section_preview,
-                             slack_summary, split_indicators, thread_summary, validate, without_ips)
+                             slack_summary, slug, split_indicators, thread_summary, validate, without_ips)
 
 PLAYBOOK = Path(__file__).resolve().parent / "playbook"  # Packaged defaults.
 # Site-specific files an operator may replace from the config directory. The investigation contract
@@ -97,6 +97,24 @@ def remember(config, target, subjects):
     except (OSError, sqlite3.Error) as error:
         print(f"Incident store not updated: {error}", file=sys.stderr)
         return None
+
+
+def slack_view(config, found=None):
+    """What `slack_summary` needs beyond the report: the raw values Slack may show, when the operator allows
+    that, and the references called benign. `found` are the indicators of the scan at hand, otherwise the
+    stored ones are used. Without a readable store the message shows less, never more."""
+    view = {"indicators": None, "muted": ()}
+    if config.indicators == "slack" and found is not None:
+        view["indicators"] = {}
+        for reference, kind, value in found:
+            view["indicators"].setdefault(slug(reference), []).append((kind, value))
+    try:
+        view["muted"] = store.muted(config)
+        if config.indicators == "slack" and found is None:
+            view["indicators"] = store.indicators(config)
+    except (OSError, sqlite3.Error) as error:
+        print(f"Incident store not read: {error}", file=sys.stderr)
+    return view
 
 
 def quiet(config, status, changes, notable):
@@ -331,7 +349,8 @@ def finish(config, found, target, start, end, gap=None, title=""):
         build_dashboard(config)
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f"Dashboard not updated: {error}", file=sys.stderr)
-    message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services)
+    view = slack_view(config, found.subjects)
+    message = title + slack_summary(found.body, start, end, found.through, found.status, display(target), config.services, **view)
     if changes:
         message += "\n\n*Incident changes*\n" + "\n".join(f"• {line}" for line in changes)
     if found.removed:
@@ -344,7 +363,7 @@ def finish(config, found, target, start, end, gap=None, title=""):
     if gap:
         message += (f"\n\n*Skipped*\nNot reviewed: {jst_range(*gap)}. The checkpoint was more than "
                     f"{config.max_window // 3600} h old (`max_window_hours`). `secwatch scan --backfill` reviews it.")
-    reply = thread_summary(found.body)
+    reply = thread_summary(found.body, view["indicators"])
     if not config.slack:
         print("Slack not posted (--no-slack). Read the result with `secwatch show` or `secwatch dashboard --open`.")
         return
@@ -575,8 +594,9 @@ def show(config, name=None):
     text = report.read_text(encoding="utf-8")
     start, end, through, status = read_header(text)
     body = text.split("\n---\n", 1)[1].strip()
-    print(slack_summary(body, start, end, through, status, display(report), config.services))
-    reply = thread_summary(body)
+    view = slack_view(config)
+    print(slack_summary(body, start, end, through, status, display(report), config.services, **view))
+    reply = thread_summary(body, view["indicators"])
     if reply:
         print("\n" + reply)
     found = store.indicators(config, {row[0] for row in store.sightings(body)})

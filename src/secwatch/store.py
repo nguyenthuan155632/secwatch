@@ -15,7 +15,7 @@ import sqlite3
 from contextlib import closing
 from datetime import timedelta
 
-from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header, split_indicators
+from secwatch.report import REPORT_NAME, UTC_FORMAT, parse_utc, read_header, read_heading, slug, split_indicators
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -57,41 +57,21 @@ CREATE TABLE IF NOT EXISTS labels (
 """
 RANK = {"low": 1, "medium": 2, "high": 3}
 VERDICTS = ("attack", "benign", "unsure")
-REFERENCE = re.compile(r"[a-z0-9][a-z0-9-]{2,79}")
 EXPIRY = timedelta(days=7)  # Playbook section 7: an item without new evidence for this long is dropped.
 FINDINGS = re.compile(r"^## Findings[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
-# Changes worth an operator's attention, when the incident is verified and at least medium.
+# Changes worth an operator's attention, when the incident is verified and at least `alert_severity`.
 ALERTING = ("opened", "reopened", "escalated", "verified")
-
-
-def slug(text):
-    """A reference as a stable key: older reports wrote the same reference with spaces or capitals."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:80]
 
 
 def sightings(body):
     """Yield (reference, phase, severity, verified, note) for each finding heading that states a severity.
-
-    Every field has passed a strict pattern or comes from a fixed word list, so report text, which
-    may echo attacker-controlled telemetry, cannot reach the store or the operator's terminal as is.
-    """
-    section = FINDINGS.search(body)
-    seen = set()
+    A reference counts once."""
+    section, seen = FINDINGS.search(body), set()
     for heading in re.findall(r"^### (.+)$", section[1] if section else "", re.M):
-        parts = re.split(r"\s[—–-]\s", heading)
-        if len(parts) < 2:
-            continue
-        reference = slug(" ".join(parts[:-1]))
-        notes = " ".join(re.findall(r"\((.*?)\)", parts[-1])).lower()
-        words = set(re.findall(r"[a-z]+", re.sub(r"\(.*?\)", "", parts[-1]).lower()))
-        severity = [level for level in ("high", "medium", "low") if level in words]
-        if not severity or not REFERENCE.fullmatch(reference) or reference in seen:
-            continue
-        seen.add(reference)
-        phase = next((word for word in ("escalating", "new", "recurring") if word in words), None)
-        verified = 0 if "unverified" in words else 1 if "verified" in words else None
-        note = "closed" if "closed" in notes or "closed" in words else "quiet" if "no new evidence" in notes else ""
-        yield reference, phase, severity[0], verified, note
+        found = read_heading(heading)
+        if found and found[0] not in seen:
+            seen.add(found[0])
+            yield found
 
 
 def path(config):
@@ -191,7 +171,7 @@ def sync(config):
 def alerting(config, changes):
     """The changes an operator should hear about, as lines for Slack.
 
-    A change counts when the incident is verified and at least medium afterwards. An incident the
+    A change counts when the incident is verified and at least `alert_severity` afterwards. An incident the
     operator marked benign stays quiet until its severity rises.
     """
     lines = []
@@ -199,7 +179,7 @@ def alerting(config, changes):
         for reference, change, detail in changes:
             row = database.execute("SELECT severity, verified FROM incidents WHERE scope=? AND reference=?",
                                    (config.scope, reference)).fetchone()
-            if change not in ALERTING or not row or not row[1] or RANK[row[0]] < RANK["medium"]:
+            if change not in ALERTING or not row or not row[1] or RANK[row[0]] < RANK[config.alert_severity]:
                 continue
             if _verdict(database, config.scope, reference) == "benign" and change != "escalated":
                 continue
@@ -219,6 +199,13 @@ def _keep(database, scope, report, subjects):
                          "SET first_report=min(first_report, excluded.first_report), "
                          "last_report=max(last_report, excluded.last_report)",
                          [(scope, slug(reference), kind, value, report, report) for reference, kind, value in subjects])
+
+
+def muted(config):
+    """References whose latest operator verdict is benign."""
+    with closing(connect(config)) as database:
+        return {reference for (reference,) in database.execute("SELECT DISTINCT reference FROM labels WHERE scope=?", (config.scope,))
+                if _verdict(database, config.scope, reference) == "benign"}
 
 
 def keep_subjects(config, report, subjects):

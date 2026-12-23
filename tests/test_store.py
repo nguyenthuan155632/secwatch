@@ -174,6 +174,36 @@ class IndicatorsTest(StoreTestCase):
         self.assertEqual(store.indicators(self.config), known)
         self.assertEqual(len(known["api-mapping"]), 7)
 
+    def test_slack_level_names_a_few_values_and_the_other_levels_none(self):
+        finding = ("## Findings\n\n### api-mapping — new, low, verified\n\n- **Who:** anonymous client, 5 addresses\n"
+                   "- **What:** 1,204 schema queries from 192.0.2.14 and 203.0.113.99, 12:01 to 12:20 UTC\n- **Next step:** block the client at the WAF\n")
+        values = ("\n## Indicators\n\n" + "".join(f"- api-mapping | ip | 192.0.2.{last}\n" for last in range(10, 15))
+                  + "- api-mapping | user-agent | Mozilla/5.0 Chrome/120.0.0.0 (ops@example.com)\n- api-mapping | storefront-user-id | 48213\n"
+                  "- api-mapping | domain | x1.callback.example\n")
+        plain = "\n## Plain summary\n\nA client at 192.0.2.10 and 203.0.113.99 mapped the API.\n"
+        texts = {}
+        for clock, level in (("12:30", "store"), ("13:30", "report"), ("14:30", "slack")):
+            self.config = dataclasses.replace(self.config, indicators=level)
+            self.body = HEAD + finding + plain + values
+            self.slack.reset_mock()
+            self.investigate_at(clock)
+            texts[level] = [self.slack_text(call) for call in self.slack.call_args_list]
+        for level in ("store", "report"):
+            main, thread = texts[level]
+            self.assertIn("*New or escalating*\n• `api-mapping` new, low\n    What: 1,204 schema queries from [IP in report] and "
+                          "[IP in report], 12:01 to 12:20 UTC\n    Next step: block the client at the WAF\n"
+                          "    Who: anonymous client, 5 addresses\n\n*Report*", main)
+            self.assertIn("A client at [IP in report] and [IP in report] mapped", thread)
+            for value in ("192.0.2", "48213", "Chrome", "callback.example"):
+                self.assertNotIn(value, main + thread)
+        main, thread = texts["slack"]
+        self.assertIn("from 192.0.2.14 and [IP in report], 12:01", main)
+        self.assertIn("    Who: anonymous client, 5 addresses · 192.0.2.10, 192.0.2.11, 192.0.2.12 +2 more · storefront-user-id 48213 · "
+                      "agent `Mozilla/5.0 Chrome/120.0.0.0 ([removed])` · `x1.callback.example`\n", main)
+        self.assertIn("A client at 192.0.2.10 and [IP in report] mapped", thread)
+        self.assertNotIn("example.com", main + thread)
+        self.assertIn("192.0.2.12 +2 more", self.show("show"))
+
     def test_database_of_an_earlier_release_keeps_its_rows(self):
         store.path(self.config).parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(store.path(self.config)) as database:
@@ -268,6 +298,27 @@ class SlackByChangeTest(StoreTestCase):
                       self.slack_text())
         self.scan("15:30", ("accounts-spray", "recurring, medium, verified"))
         self.assertEqual(self.slack.call_count, 2)
+
+    def test_low_alert_severity_posts_a_verified_low_change(self):
+        self.scan("12:30")
+        self.scan("13:30", ("accounts-spray", "new, low, verified"))
+        self.assertEqual(self.slack.call_count, 1)
+        self.config = dataclasses.replace(self.config, alert_severity="low")
+        self.scan("14:30", ("storefront-probe", "new, low, unverified"))
+        self.assertEqual(self.slack.call_count, 1)
+        self.scan("15:30", ("image-worker-probe", "new, low, verified"))
+        self.assertEqual(self.slack.call_count, 2)
+        self.assertIn("• `image-worker-probe` opened (low)", self.slack_text())
+
+    def test_benign_reference_is_not_listed_as_new(self):
+        self.config = dataclasses.replace(self.config, slack_mode="every-scan")
+        self.scan("12:30", ("accounts-spray", "new, medium, verified"))
+        self.assertIn("*New or escalating*\n• `accounts-spray` new, medium", self.slack_text())
+        store.triage(self.config, "accounts-spray", "benign", "", parse_utc("2026-11-28T13:00:00Z"))
+        self.scan("13:30", ("accounts-spray", "new, medium, verified"))
+        self.assertNotIn("*New or escalating*", self.slack_text())
+        self.scan("14:30", ("accounts-spray", "escalating, high, verified"))
+        self.assertIn("• `accounts-spray` escalating, high", self.slack_text())
 
     def test_partial_scan_gate_warning_and_heartbeat_still_post(self):
         self.scan("12:30")

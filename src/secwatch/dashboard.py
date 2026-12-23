@@ -318,6 +318,7 @@ def render(config, now, days=7, actions=""):
     incidents = store.incidents(config)
     suggested = store.suggestions(config)
     known = store.indicators(config)
+    allowed, muted = known if config.indicators == "slack" else None, store.muted(config)
     notes = store.investigations(config)
     looked = {reference: (at, severity, conclusion) for reference, at, severity, _, conclusion, _ in notes}
     note_entries = [
@@ -469,8 +470,8 @@ def render(config, now, days=7, actions=""):
     for index, (path, start, end, through, status) in enumerate(listed):
         text = path.read_text(encoding="utf-8")
         body = text.split("\n---\n", 1)[1].strip()
-        summary = slack_summary(body, start, end, through, status, path.name, config.services).split("\n\n", 1)
-        reply = thread_summary(body)
+        summary = slack_summary(body, start, end, through, status, path.name, config.services, allowed, muted).split("\n\n", 1)
+        reply = thread_summary(body, allowed)
         entries.append(
             f'<details class="scan"{" open" if index == 0 else ""}><summary><span>{escape(_clock(start, now))} – '
             f'{end.astimezone(JST):%H:%M} JST</span><span class="pill{"" if status in ("complete", None) else " warn"}">'
